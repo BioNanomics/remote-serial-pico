@@ -83,7 +83,13 @@ class UART:
     def write(self, data):
         if isinstance(data, str):
             data = data.encode('utf-8')
-        _say('UART-TX ' + bytes(data).hex())
+        data = bytes(data)
+        # A real rp2 UART with timeout=0 takes only what fits in its TX buffer
+        # and returns that count. PICO_SIM_UART_TX_MAX reproduces that.
+        cap = int(os.environ.get('PICO_SIM_UART_TX_MAX', '0'))
+        if cap:
+            data = data[:cap]
+        _say('UART-TX ' + data.hex())
         return len(data)
 
 

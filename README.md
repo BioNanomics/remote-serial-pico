@@ -296,6 +296,8 @@ PtyServer service restarts.
 | `node: not found` from systemd | Use the absolute path from `which node` in `ExecStart=` |
 | Nothing in `/tmp/deployer.log` on plug-in | udev rule not installed, or MicroPython not flashed — a board in BOOTSEL/mass-storage mode is not `2e8a:0005` and is ignored |
 | Deployer runs but Pico never connects | Wrong SSID/password captured, Pi's IP changed since flashing, or client isolation on the WiFi |
+| Replugging a Pico does not redeploy it ("already has these files and settings; leaving it alone") | Expected: the deployer skips a board whose files and `config.json` have not changed, so watchdog resets and Pi reboots do not trigger a copy-and-reset loop. To force a deploy, `sudo rm /home/project/deployed/<serial>` and replug. Flashing MicroPython clears these records |
+| "Error during transfer … Pico scripts NOT deployed" once, then success | The board was already running with its watchdog armed, and the watchdog reset it during the copy. The board reboots, the retry lands in `main.py`'s 5 s boot grace, and it succeeds |
 | Pico LED blinks forever | Cannot join WiFi — re-flash `config.json` |
 | `cannot open /home/project/<name>` | The Pico is not currently connected, so there is no live pty behind that symlink |
 | `Error: port in use` on 50000 | Something else already bound it; check with `ss -tlnp \| grep 50000` |

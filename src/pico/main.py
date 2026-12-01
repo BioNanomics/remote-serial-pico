@@ -29,7 +29,11 @@ PICO_ID       = config['PICO_ID']
 
 # Initialize UART and onboard LED
 uart1 = UART(1, 19200)
-uart1.init(19200, bits=8, parity=None, stop=1, tx=4, rx=5)
+# Bigger buffers than the 256-byte defaults: 4 KB is about 2 s of traffic at
+# 19200 baud, so neither direction has to wait on the other inside one pass
+# of the relay loop. The buffers alone do not make writes complete, see
+# uart_write_all().
+uart1.init(19200, bits=8, parity=None, stop=1, tx=4, rx=5, txbuf=4096, rxbuf=4096)
 led = Pin("LED", Pin.OUT)
 
 # Hardware watchdog: if the main loop ever stops calling wdt.feed() -- a true
@@ -40,6 +44,18 @@ led = Pin("LED", Pin.OUT)
 # socket calls by SOCKET_TIMEOUT, the relay loop by POLL_TIMEOUT_MS, and
 # longer sleeps go through sleep_fed() so they keep feeding it.
 WATCHDOG_TIMEOUT_MS = 8388
+
+# Boot grace before the watchdog starts. The RP2040 watchdog cannot be
+# stopped once armed, and PicoScriptDeployer.py copies files with rshell,
+# which interrupts main.py and takes far longer than 8 s. Armed at once, the
+# watchdog reset the board in the middle of the copy (three failed deploys in
+# a row on the bench, 2026-12-01). The deployer starts within a second or two
+# of the board appearing, so its Ctrl-C lands in this sleep, main.py stops
+# here, and no watchdog is running while files are copied.
+BOOT_GRACE_S = config.get('BOOT_GRACE_S', 5)
+if BOOT_GRACE_S:
+    print(f"[Boot] Watchdog starts in {BOOT_GRACE_S} s")
+    time.sleep(BOOT_GRACE_S)
 wdt = WDT(timeout=WATCHDOG_TIMEOUT_MS)
 
 # No socket call may block longer than this, so a stalled network turns into
@@ -102,6 +118,16 @@ def connect_wifi():
                 wdt.feed()
                 blink_led()
             print(f"[WiFi] Connected! IP: {wlan.ifconfig()[0]}")
+            # Power saving off. With the default (PM_PERFORMANCE) the radio
+            # dozes between beacons and, on the office WiFi and on a phone
+            # hotspot, frames addressed to the Pico were lost: its SYN reached
+            # the Pi, the Pi's SYN-ACK never reached it (bench test 2026-12-01,
+            # docs/bench-test-2026-11.md). It only takes effect after the join.
+            try:
+                wlan.config(pm=getattr(network.WLAN, "PM_NONE", 0xa11140))
+                print(f"[WiFi] Power saving off (pm={hex(wlan.config('pm'))})")
+            except Exception as e:
+                print(f"[WiFi] Could not turn power saving off: {e}")
             led.off()
             wifi_backoff.reset()
             return
@@ -160,10 +186,26 @@ def tcp_send(sock, data):
     wdt.feed()
     send_all(sock, data)
 
+def uart_write_all(data):
+    """Write every byte of data to the UART.
+
+    UART.write() with timeout=0 (the default) only takes what fits in the TX
+    buffer and FIFO and returns that count; the rest was silently dropped. In
+    a GP4-GP5 loopback every burst longer than 289 bytes came back cut at
+    289 (bench test 2026-12-01). Loop until it is all queued, feeding the
+    watchdog: a full 4 KB at 19200 baud takes about 2 s to drain."""
+    mv = memoryview(data)
+    while len(mv):
+        n = uart1.write(mv) or 0
+        mv = mv[n:]
+        if not n:
+            wdt.feed()
+            time.sleep(0.002)
+
 def handle_server_event(sock, heartbeat, kind, value):
     """Act on one event from PicoLink.receive(). Only 'data' touches the UART."""
     if kind == 'data':
-        uart1.write(value)
+        uart_write_all(value)
         print(f"[UART] Sent to UART: {safe_decode(value)!r}")
         blink_led()
     elif kind == 'pong':
@@ -231,15 +273,31 @@ while True:
             # Server -> us. poll() sleeps until the socket has something or
             # POLL_TIMEOUT_MS passes, whichever is first. The decoder inside
             # PicoLink keeps partial frames between reads.
+            # Read before reacting to a hangup: when the Pi refuses a board
+            # it writes the refusal and closes at once, and both can arrive in
+            # the same poll. Checking POLLHUP first threw the refusal away and
+            # the board reconnected within a second instead of waiting
+            # REFUSED_DELAY (an intermittent firmware simulation failure).
             for _, event in poller.poll(POLL_TIMEOUT_MS):
-                if event & (select.POLLHUP | select.POLLERR):
-                    raise OSError('socket reported hangup/error')
                 if event & select.POLLIN:
                     data = s.recv(RECV_SIZE)
-                    if not data:
+                    if data:
+                        for kind, value in link.receive(data):
+                            handle_server_event(s, heartbeat, kind, value)
+                    elif not event & (select.POLLHUP | select.POLLERR):
                         raise OSError('server closed the connection')
-                    for kind, value in link.receive(data):
-                        handle_server_event(s, heartbeat, kind, value)
+                if event & (select.POLLHUP | select.POLLERR):
+                    # Drain anything still buffered (a refusal) before giving up.
+                    while True:
+                        try:
+                            data = s.recv(RECV_SIZE)
+                        except OSError:
+                            break
+                        if not data:
+                            break
+                        for kind, value in link.receive(data):
+                            handle_server_event(s, heartbeat, kind, value)
+                    raise OSError('socket reported hangup/error')
 
             now = time.time()
             if not link.registered and now > register_deadline:

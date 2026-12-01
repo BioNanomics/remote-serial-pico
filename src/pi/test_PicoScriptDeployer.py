@@ -195,15 +195,19 @@ class TestConfigAndTransfer(unittest.TestCase):
         self.assertIn('NOT deployed', self._log())
         self.assertNotIn('deployed :)', self._log())
 
-    def test_reset_sends_ctrl_d_to_the_board(self):
+    def test_reset_is_a_hard_reset_not_ctrl_d(self):
         writes = []
         with mock.patch.object(D.os, 'open', lambda *a, **k: 7), \
              mock.patch.object(D.os, 'write', lambda fd, b: writes.append((fd, b))), \
              mock.patch.object(D.os, 'close', lambda fd: None), \
+             mock.patch.object(D.time, 'sleep', lambda s: None), \
              mock.patch.object(D.tty, 'setraw', lambda fd: None):
             self.assertTrue(D.reset_pico('/dev/ttyACM0'))
-        self.assertEqual(writes, [(7, b'\r\x04')])
-        self.assertIn('Pico reset', self._log())
+        sent = b''.join(b for _, b in writes)
+        self.assertNotIn(b'\x04', sent)   # a soft reset left the radio unusable
+        self.assertTrue(sent.startswith(b'\r\x03\x03'))
+        self.assertIn(b'machine.reset()', sent)
+        self.assertIn('hard reset', self._log())
 
     def test_reset_failure_is_logged_not_raised(self):
         with mock.patch.object(D.os, 'open', side_effect=OSError(2, 'gone')):
@@ -214,6 +218,103 @@ class TestConfigAndTransfer(unittest.TestCase):
         with mock.patch.object(D.subprocess, 'check_call', return_value=0):
             self.assertTrue(D.transfer_script_to_pico('/dev/ttyACM0'))
         self.assertIn('deployed :)', self._log())
+
+
+class TestSkipUnchangedDeploy(unittest.TestCase):
+    """A watchdog reset, main.py's own machine.reset() and every Pi boot
+    re-enumerate the board; none of them may redeploy and reset it again."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        self.state = os.path.join(d, 'deployed')
+        self.files = {}
+        for name in ('main.py', 'net_util.py', 'frame.py', 'config.json'):
+            path = os.path.join(d, name)
+            with open(path, 'w') as fh:
+                fh.write(f'# {name}\n')
+            self.files[name] = path
+        self.calls = []
+        self.patches = [
+            mock.patch.object(D, 'LOG_PATH', os.path.join(d, 'deployer.log')),
+            mock.patch.object(D, 'DEPLOY_STATE_DIR', self.state),
+            mock.patch.object(D, 'PICO_MAIN_PATH', self.files['main.py']),
+            mock.patch.object(D, 'PICO_NET_UTIL_PATH', self.files['net_util.py']),
+            mock.patch.object(D, 'PICO_FRAME_PATH', self.files['frame.py']),
+            mock.patch.object(D, 'PICO_CONFIG_PATH', self.files['config.json']),
+            mock.patch.object(D, 'update_config_json', lambda serial: True),
+            mock.patch.object(D, 'transfer_script_to_pico',
+                              lambda port: self.calls.append('copy') or self.copy_ok),
+            mock.patch.object(D, 'reset_pico',
+                              lambda port: self.calls.append('reset') or self.reset_ok),
+            mock.patch.object(D.sys, 'argv', ['x', '/dev/ttyACM0', '2e8a', '0005', 'e661abcd']),
+        ]
+        self.copy_ok = self.reset_ok = True
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def _log(self):
+        return open(os.path.join(self.tmp.name, 'deployer.log')).read()
+
+    def test_first_plug_in_copies_and_resets(self):
+        self.assertEqual(D.main(), 0)
+        self.assertEqual(self.calls, ['copy', 'reset'])
+
+    def test_re_enumeration_with_nothing_changed_leaves_the_board_alone(self):
+        D.main()
+        self.calls.clear()
+        self.assertEqual(D.main(), 0)
+        self.assertEqual(self.calls, [])
+        self.assertIn('leaving it alone', self._log())
+
+    def test_new_wifi_or_address_in_config_redeploys(self):
+        D.main()
+        self.calls.clear()
+        with open(self.files['config.json'], 'w') as fh:
+            fh.write('{"WIFI_SSID": "other"}')
+        D.main()
+        self.assertEqual(self.calls, ['copy', 'reset'])
+
+    def test_new_firmware_redeploys(self):
+        D.main()
+        self.calls.clear()
+        with open(self.files['main.py'], 'a') as fh:
+            fh.write('# changed\n')
+        D.main()
+        self.assertEqual(self.calls, ['copy', 'reset'])
+
+    def test_failed_copy_is_retried_on_the_next_plug_in(self):
+        self.copy_ok = False
+        self.assertEqual(D.main(), 1)
+        self.copy_ok = True
+        self.calls.clear()
+        D.main()
+        self.assertEqual(self.calls, ['copy', 'reset'])
+
+    def test_failed_reset_is_retried_on_the_next_plug_in(self):
+        # The board is left at the REPL; a replug must not be skipped.
+        self.reset_ok = False
+        D.main()
+        self.reset_ok = True
+        self.calls.clear()
+        D.main()
+        self.assertEqual(self.calls, ['copy', 'reset'])
+
+    def test_records_are_per_board(self):
+        D.main()
+        self.calls.clear()
+        with mock.patch.object(D.sys, 'argv', ['x', '/dev/ttyACM1', '2e8a', '0005', 'e661beef']):
+            D.main()
+        self.assertEqual(self.calls, ['copy', 'reset'])
+
+    def test_serial_cannot_escape_the_state_directory(self):
+        D.remember_deployed('../../etc/passwd', 'abc', state_dir=self.state)
+        self.assertEqual(os.listdir(self.state), ['etcpasswd'])
 
 
 if __name__ == '__main__':

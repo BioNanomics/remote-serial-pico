@@ -41,7 +41,8 @@ def main():
         shutil.copy(os.path.join(args.src, name), board)
     with open(os.path.join(board, 'config.json'), 'w') as fh:
         json.dump({'WIFI_SSID': 'sim', 'WIFI_PASSWORD': 'sim', 'IP_ADDRESS': args.host,
-                   'PORT': args.port, 'PICO_ID': args.id}, fh)
+                   'PORT': args.port, 'PICO_ID': args.id,
+                   'BOOT_GRACE_S': 0}, fh)   # no deployer to wait for here
 
     # The stand-ins must shadow any real module of the same name, and main.py
     # must import net_util/frame from the "board", exactly as on hardware.

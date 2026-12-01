@@ -127,7 +127,12 @@ function savePicoMappingToFile() {
 
 // Setup pty for a given Pico
 function setupPicoPty(picoName) {
-    const myPty = pty.open();
+    // encoding: null gives Buffers on 'data' and lets write() take a Buffer.
+    // With node-pty's default ('utf8') every byte 0x80-0xFF was decoded to
+    // U+FFFD on the way in and re-encoded as two UTF-8 bytes on the way out:
+    // a GP4-GP5 loopback returned c3 bd for each of them (bench test
+    // 2026-12-01, docs/bench-test-2026-11.md).
+    const myPty = pty.open({ encoding: null });
     createSymlink(picoName, myPty.ptsName);
     
     if (!picoDevices[picoName]) {
@@ -199,7 +204,7 @@ function routePtyCmdToSocket(picoName) {
 function writePicoRespToPty(picoName, payload) {
     const myPty = picoDevices[picoName] && picoDevices[picoName].pty;
     if (myPty) {
-        myPty.write(payload.toString('latin1'));
+        myPty.write(payload);
         logger.info(`Response from ${picoName}: ${JSON.stringify(payload.toString('latin1'))}`);
     }
 }

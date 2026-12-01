@@ -151,9 +151,9 @@ relay() {   # relay "label"
     out=$(as_pi python3 /srv/ci/fake_pico.py --src "$CLONE/src/pico" --id "$PICO_ID" --high-bytes 2>&1); code=$?
     echo "$out"
     expect_ok "$1: simulated Pico registers and relays byte-exact both ways" test $code -eq 0
-    if grep -q HIGH_BYTES_FAILED <<<"$out"; then
-        known "$1: pty is not byte-transparent for 0x80-0xFF (issue #19 review, 'other issues')"
-    fi
+    # Was a known issue until PtyServer opened its ptys with encoding: null
+    # (docs/bench-test-2026-11.md); now a regression would fail the run.
+    expect_ok "$1: pty is byte-transparent for 0x80-0xFF" bash -c '! grep -q HIGH_BYTES_FAILED <<<"$0"' "$out"
 }
 
 step "service, doctor, permissions"

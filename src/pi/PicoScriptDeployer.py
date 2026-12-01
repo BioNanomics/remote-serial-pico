@@ -12,6 +12,7 @@ knows them and from hostapd.conf if it does not, and the address handed to the
 Pico is the one on the WiFi interface, which is the only one a Pico can reach.
 """
 import datetime
+import hashlib
 import json
 import os
 import socket
@@ -30,6 +31,9 @@ NM_KEYFILE_DIR = '/etc/NetworkManager/system-connections'
 HOSTAPD_CONF = '/etc/hostapd/hostapd.conf'
 WIFI_INTERFACE = 'wlan0'   # the interface the Picos are on, client or AP
 LOG_PATH = '/tmp/deployer.log'
+# One file per board serial, holding the digest of the last bundle copied to
+# it. PicoFirmwareFlasher.py empties this directory when it flashes a board.
+DEPLOY_STATE_DIR = os.environ.get('PICO_DEPLOY_STATE_DIR', '/home/project/deployed')
 
 TCP_PORT = 50000
 
@@ -265,10 +269,71 @@ def transfer_script_to_pico(port):
     return True
 
 
+# --- Do not redeploy an unchanged bundle -------------------------------------
+#
+# udev runs this script on every "add" of the board's serial port, and that is
+# not only a replug: a watchdog reset, main.py's own machine.reset() when the
+# radio will not join, and every Pi boot (udev replays "add" for devices that
+# are already plugged in) all re-enumerate the board. Copying and resetting on
+# each of those turned one reset into a loop, and a board that had just
+# recovered was knocked over again (bench test 2026-12-01). So remember what
+# was last copied to each board, and leave the board alone when nothing has
+# changed. Touching it at all would interrupt main.py: rshell stops it.
+
+def bundle_digest(paths):
+    """SHA-256 over the files that make up a deploy, names included."""
+    h = hashlib.sha256()
+    for path in paths:
+        h.update(os.path.basename(path).encode() + b'\0')
+        with open(path, 'rb') as fh:
+            h.update(fh.read())
+        h.update(b'\0')
+    return h.hexdigest()
+
+
+def _state_path(pico_serial_id, state_dir):
+    # The serial comes from udev; keep it to a safe file name anyway.
+    safe = ''.join(c for c in str(pico_serial_id) if c.isalnum()) or 'unknown'
+    return os.path.join(state_dir, safe)
+
+
+def last_deployed(pico_serial_id, state_dir=None):
+    try:
+        with open(_state_path(pico_serial_id, state_dir or DEPLOY_STATE_DIR)) as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def remember_deployed(pico_serial_id, digest, state_dir=None):
+    state_dir = state_dir or DEPLOY_STATE_DIR
+    try:
+        os.makedirs(state_dir, mode=0o755, exist_ok=True)
+        path = _state_path(pico_serial_id, state_dir)
+        tmp = path + '.tmp'
+        with open(tmp, 'w') as fh:
+            fh.write(digest + '\n')
+        os.replace(tmp, path)
+    except OSError as err:
+        # Not fatal: the next re-enumeration just deploys again.
+        log_message(f'could not record the deploy for {pico_serial_id}: {err}')
+
+
+def forget_deployed(pico_serial_id, state_dir=None):
+    try:
+        os.remove(_state_path(pico_serial_id, state_dir or DEPLOY_STATE_DIR))
+    except OSError:
+        pass
+
+
 def reset_pico(port):
-    """rshell leaves the board at the REPL with main.py interrupted, so a freshly
-    provisioned Pico would sit idle until someone replugged it. A Ctrl-D soft
-    reset makes it run the files that were just copied."""
+    """rshell leaves the board at the REPL with main.py interrupted, so it has
+    to be restarted to run the files just copied. A hard reset, not Ctrl-D: a
+    soft reset leaves the CYW43 radio powered and, several times on the bench,
+    unusable afterwards ("Failed to start CYW43", EPERM, or joined but
+    deaf to unicast). Ctrl-C first, in case anything is still running.
+    The hard reset re-enumerates USB and udev runs this script again; the
+    digest check in main() makes that second run a no-op."""
     try:
         fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
     except OSError as err:
@@ -276,13 +341,15 @@ def reset_pico(port):
         return False
     try:
         tty.setraw(fd)
-        os.write(fd, b'\r\x04')
+        os.write(fd, b'\r\x03\x03')
+        time.sleep(0.2)
+        os.write(fd, b'import machine; machine.reset()\r')
     except OSError as err:
         log_message(f'could not reset the Pico: {err}')
         return False
     finally:
         os.close(fd)
-    log_message('Pico reset; main.py is starting')
+    log_message('Pico hard reset; main.py is starting')
     return True
 
 
@@ -295,9 +362,26 @@ def main():
 
     log_message(f'Pico detected - Port: {devname}, ID: {pico_serial_id}')
     update_config_json(pico_serial_id)
+    bundle = [PICO_MAIN_PATH, PICO_NET_UTIL_PATH, PICO_FRAME_PATH, PICO_CONFIG_PATH]
+    try:
+        digest = bundle_digest(bundle)
+    except OSError as err:
+        log_message(f'could not read the files to deploy: {err}')
+        return 1
+    if last_deployed(pico_serial_id) == digest:
+        log_message(f'{pico_serial_id} already has these files and settings; '
+                    f'leaving it alone (delete {_state_path(pico_serial_id, DEPLOY_STATE_DIR)} '
+                    f'to force a deploy)')
+        return 0
+    # Forget first: if the copy fails half-way, the next plug-in must retry.
+    forget_deployed(pico_serial_id)
     if not transfer_script_to_pico(devname):
         return 1
-    reset_pico(devname)
+    remember_deployed(pico_serial_id, digest)
+    if not reset_pico(devname):
+        # The board is sitting at the REPL. A replug must deploy and reset
+        # again, not be skipped as "already up to date".
+        forget_deployed(pico_serial_id)
     return 0
 
 
