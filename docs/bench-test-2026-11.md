@@ -244,6 +244,29 @@ branch is not on GitHub yet, so the installer could not clone it).
 | R7 | Re-flash in BOOTSEL with auto-flash on | ✅ but the deploy failed three times first (finding 8) | ✅ flashed in 13 s, "Cleared 1 deploy record(s)", copied on the **first** attempt, hard reset, skip, registered; loopback 9/9, `doctor` all good |
 | R8 | Loopback L1–L9 | 5 of 9 | ✅ 9 of 9 |
 | R9 | ASCII bursts 64 / 256 / 512 / 1024 / 4096 bytes (L10) | cut at 289 | ✅ all exact |
+| R10 | Node-RED drives the port (see below) | not tested | ✅ opened the pty at 19200 8N1 and every send came back byte-exact; nothing came back with the wire pulled |
+
+### Node-RED on the port
+
+The office drives these ports from Node-RED, so the last check used it
+instead of a script. Node-RED 4.1.18 with `node-red-node-serialport` was
+installed on the bench Pi, running as the same user as PtyServer (this is
+`main`'s install layout; PR #33 moves PtyServer to its own service user, so
+group access has to be checked again there). A flow sends three payloads
+through a `serial out` node on `/home/project/<serial>` and shows what a
+`serial in` node gets back, as text and hex.
+
+| Step | Sent | Received |
+| --- | --- | --- |
+| Wire on | `#1,1,MOVE,50\r` (13 bytes) | the same 13 bytes, about 1 s later |
+| Wire on | `hello blinds\r\n` (14 bytes) | the same 14 bytes |
+| Wire on | bytes 0x80–0xFF (128 bytes) | the same 128 bytes, hex `80 81 82 … ff` |
+| Wire on, 11 presses 8 s apart | `#1,1,MOVE,50\r` | ✅ 11 of 11 |
+| Wire pulled off one pin, 3 presses | `#1,1,MOVE,50\r` | nothing, as expected |
+| Wire back on, 3 presses | `#1,1,MOVE,50\r` | ✅ 3 of 3 |
+
+Node-RED is not part of this repository; it was installed only for the
+test.
 
 A deploy to a board that is already running, with its watchdog armed (for
 example after `config.json` changes while the board is connected), still
