@@ -191,7 +191,7 @@ All on branch `fix/19-pico-wifi-recovery`, based on `main` at `4148af8`.
 | --- | --- | --- |
 | 1 | `src/pico/main.py` | After a successful join, `wlan.config(pm=WLAN.PM_NONE)` (falls back to `0xa11140`), logged as `[WiFi] Power saving off (pm=0xa11140)` |
 | 2 | `src/pi/PicoScriptDeployer.py` | `reset_pico()` sends Ctrl-C then `machine.reset()` instead of Ctrl-D |
-| 3 | `src/pi/PicoScriptDeployer.py` | Records a SHA-256 of the deployed bundle (`main.py`, `net_util.py`, `frame.py`, `config.json`) per board serial in `/home/project/deployed/<serial>` and leaves the board alone when nothing changed. The record is removed before copying and after a failed reset, so a failure is retried on the next plug-in. Delete the record to force a deploy |
+| 3 | `src/pi/PicoScriptDeployer.py` | Records a SHA-256 of the deployed bundle (`main.py`, `net_util.py`, `frame.py`, `config.json`) per board serial in `/var/lib/remote-serial-pico/deployed/<serial>` and leaves the board alone when nothing changed. The record is removed before copying and after a failed reset, so a failure is retried on the next plug-in. Delete the record to force a deploy |
 | 3 | `src/pi/PicoFirmwareFlasher.py` | Clears all deploy records after a successful flash, because a freshly flashed board must get `main.py` again |
 | 8 | `src/pico/main.py` | Waits `BOOT_GRACE_S` (default 5 s, overridable in `config.json`) before arming the watchdog |
 | 9 | `src/pi/PtyServer.js` | `pty.open({ encoding: null })`, and Buffers written to the pty as they are |

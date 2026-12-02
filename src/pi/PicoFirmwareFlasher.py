@@ -27,8 +27,10 @@ FIRMWARE_DIR = os.environ.get('PICO_FIRMWARE_DIR', '/home/project/firmware')
 LOG_PATH = os.environ.get('PICO_DEPLOYER_LOG', '/tmp/deployer.log')
 # PicoScriptDeployer.py skips a board whose last deploy matches what it would
 # copy now. A freshly flashed board has an empty filesystem, so those records
-# are wrong after a flash and have to go.
-DEPLOY_STATE_DIR = os.environ.get('PICO_DEPLOY_STATE_DIR', '/home/project/deployed')
+# are wrong after a flash and have to go. Same default as the deployer's:
+# state a root service keeps between runs goes under /var/lib, not in a home
+# directory (see DEPLOY_STATE_DIR there).
+DEPLOY_STATE_DIR = os.environ.get('PICO_DEPLOY_STATE_DIR', '/var/lib/remote-serial-pico/deployed')
 
 # Kill switch: this file must exist or the script does nothing. Deliberately
 # opt-in -- this runs as root and writes to removable media.

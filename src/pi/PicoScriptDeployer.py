@@ -33,7 +33,10 @@ WIFI_INTERFACE = 'wlan0'   # the interface the Picos are on, client or AP
 LOG_PATH = '/tmp/deployer.log'
 # One file per board serial, holding the digest of the last bundle copied to
 # it. PicoFirmwareFlasher.py empties this directory when it flashes a board.
-DEPLOY_STATE_DIR = os.environ.get('PICO_DEPLOY_STATE_DIR', '/home/project/deployed')
+# /var/lib, where Debian keeps state a service carries across reboots: this is
+# written by root (udev runs this script), and a home directory belongs to a
+# person, who could swap the files root later trusts.
+DEPLOY_STATE_DIR = os.environ.get('PICO_DEPLOY_STATE_DIR', '/var/lib/remote-serial-pico/deployed')
 
 TCP_PORT = 50000
 

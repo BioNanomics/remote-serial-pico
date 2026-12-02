@@ -220,6 +220,22 @@ class TestConfigAndTransfer(unittest.TestCase):
         self.assertIn('deployed :)', self._log())
 
 
+class TestDeployStateLocation(unittest.TestCase):
+    """The records are root's state; they must not live in anyone's home
+    directory (PR #37 review)."""
+
+    def test_default_is_under_var_lib_and_shared_with_the_flasher(self):
+        import importlib
+        import PicoFirmwareFlasher as F
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('PICO_DEPLOY_STATE_DIR', None)
+            d = importlib.reload(D).DEPLOY_STATE_DIR
+            f = importlib.reload(F).DEPLOY_STATE_DIR
+        self.assertEqual(d, '/var/lib/remote-serial-pico/deployed')
+        self.assertEqual(f, d, 'the flasher must clear the records the deployer writes')
+        self.assertFalse(d.startswith('/home'))
+
+
 class TestSkipUnchangedDeploy(unittest.TestCase):
     """A watchdog reset, main.py's own machine.reset() and every Pi boot
     re-enumerate the board; none of them may redeploy and reset it again."""
