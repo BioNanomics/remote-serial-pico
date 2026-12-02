@@ -114,6 +114,11 @@ sudo install -o rspico -g rspico -m 644 /home/project/pico_serial_map.yaml /opt/
 sudo systemctl restart ptyserver.service
 ```
 
+Anything that opens the ports needs the new path, and needs restarting so it
+picks up the `rspico` group: logging in again covers your own shell, but a
+service that was already running (Node-RED, for example) keeps the groups it
+started with until it is restarted.
+
 ### config.yaml
 
 `/opt/remote-serial-pico/config.yaml` is read by the server, by the provisioning
