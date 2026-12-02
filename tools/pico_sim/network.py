@@ -17,9 +17,19 @@ _fails_left = int(os.environ.get('PICO_SIM_WIFI_FAILS', '0'))
 
 
 class WLAN:
+    PM_NONE = 0xa11140
+    PM_PERFORMANCE = 0xa11142
+
     def __init__(self, interface=STA_IF):
         self._active = False
         self._connected = False
+        self._pm = self.PM_PERFORMANCE
+
+    def config(self, *args, **kwargs):
+        if 'pm' in kwargs:
+            self._pm = kwargs['pm']
+        if args == ('pm',):
+            return self._pm
 
     def active(self, on=None):
         if on is None:

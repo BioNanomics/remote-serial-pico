@@ -25,6 +25,12 @@ import time
 # Defaults match the paths already hardcoded throughout this project.
 FIRMWARE_DIR = os.environ.get('PICO_FIRMWARE_DIR', '/home/project/firmware')
 LOG_PATH = os.environ.get('PICO_DEPLOYER_LOG', '/tmp/deployer.log')
+# PicoScriptDeployer.py skips a board whose last deploy matches what it would
+# copy now. A freshly flashed board has an empty filesystem, so those records
+# are wrong after a flash and have to go. Same default as the deployer's:
+# state a root service keeps between runs goes under /var/lib, not in a home
+# directory (see DEPLOY_STATE_DIR there).
+DEPLOY_STATE_DIR = os.environ.get('PICO_DEPLOY_STATE_DIR', '/var/lib/remote-serial-pico/deployed')
 
 # Kill switch: this file must exist or the script does nothing. Deliberately
 # opt-in -- this runs as root and writes to removable media.
@@ -268,6 +274,25 @@ def flash(device, product_id):
         unmount(device)
 
 
+def forget_deploys(state_dir=None):
+    """Drop every deploy record. In BOOTSEL the board does not reliably tell us
+    which serial it will come back as, so clear them all; the cost is one extra
+    deploy for each other board the next time it re-enumerates."""
+    state_dir = state_dir or DEPLOY_STATE_DIR
+    try:
+        names = os.listdir(state_dir)
+    except OSError:
+        return
+    for name in names:
+        try:
+            os.remove(os.path.join(state_dir, name))
+        except OSError:
+            pass
+    if names:
+        log_message(f'Cleared {len(names)} deploy record(s) in {state_dir}; '
+                    f'the flashed board will get main.py on its next boot')
+
+
 def main():
     device = resolve_device()
     if not device:
@@ -300,6 +325,7 @@ def main():
         return 0
 
     if flash(device, product_id):
+        forget_deploys()
         log_message(f'MicroPython flashed successfully to {device}. '
                     f'The board will re-enumerate as 2e8a:0005 and '
                     f'PicoScriptDeployer.py takes over from there.')

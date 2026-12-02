@@ -117,6 +117,22 @@ test('relays bytes both ways verbatim, including bytes that look like protocol',
     assert.ok(b.state.frames.every((f) => f.opcode !== F.OPCODE.ERROR), 'no ERROR frames were exchanged');
 });
 
+test('a long command reaches the UART whole even when each write takes only part of it', { skip }, async (t) => {
+    // rp2 UART.write() with timeout=0 takes what fits in the TX buffer and
+    // returns the count; main.py used to ignore it and drop the rest
+    // (every loopback burst came back cut at 289 bytes on the bench).
+    const b = await bench(t, { env: { PICO_SIM_UART_TX_MAX: '100' } });
+    await waitFor(() => b.state.session && b.state.session.registered, 'registration');
+    const toDevice = Buffer.alloc(1000);
+    for (let i = 0; i < toDevice.length; i++) toDevice[i] = i % 256;
+    b.state.session.sendData(toDevice);
+    const tx = await waitFor(() => {
+        const all = Buffer.concat(b.uartTx());
+        return all.length >= toDevice.length && all;
+    }, 'all 1000 bytes on UART-TX');
+    assert.deepStrictEqual(tx, toDevice);
+});
+
 test('answers a PING from the server with PONG', { skip }, async (t) => {
     const b = await bench(t);
     await waitFor(() => b.state.session && b.state.session.registered, 'registration');
@@ -155,6 +171,14 @@ test('a refused registration is not retried in a tight loop', { skip }, async (t
     await sleep(2500);
     assert.strictEqual(b.state.sockets.length, 1, 'no reconnect within the first seconds');
     assert.strictEqual(b.state.exitCode, null);
+});
+
+test('turns WiFi power saving off once joined', { skip }, async (t) => {
+    // With power saving on, frames addressed to the board were lost on the
+    // office WiFi and on a phone hotspot (docs/bench-test-2026-11.md).
+    const b = await bench(t);
+    await waitFor(() => b.state.registrations.length === 1, 'REGISTER');
+    assert.ok(b.seen(/\[WiFi\] Power saving off \(pm=0xa11140\)/), b.state.stdout.join('\n'));
 });
 
 test('a radio that refuses to join on first boot is retried, not fatal', { skip }, async (t) => {

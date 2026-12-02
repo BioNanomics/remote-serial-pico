@@ -269,6 +269,35 @@ class TestFilesystemReadiness(FlasherTestCase):
 
 # --- udisksctl output parsing -----------------------------------------------
 
+class TestForgetDeploys(FlasherTestCase):
+    """After a flash the board is empty, so PicoScriptDeployer.py must not skip it."""
+
+    def test_successful_flash_clears_deploy_records(self):
+        state = os.path.join(self.firmware_dir, 'deployed')
+        os.makedirs(state)
+        open(os.path.join(state, 'e661abcd'), 'w').close()
+        self.enable()
+        self.cache_firmware()
+        with mock.patch.object(F, 'DEPLOY_STATE_DIR', state), \
+             mock.patch.object(F, 'flash', lambda device, product: True):
+            self.assertEqual(self.run_main('/dev/sda1', '0003'), 0)
+        self.assertEqual(os.listdir(state), [])
+        self.assertIn('Cleared 1 deploy record', self.log())
+
+    def test_failed_flash_keeps_deploy_records(self):
+        state = os.path.join(self.firmware_dir, 'deployed')
+        os.makedirs(state)
+        open(os.path.join(state, 'e661abcd'), 'w').close()
+        self.enable()
+        with mock.patch.object(F, 'DEPLOY_STATE_DIR', state), \
+             mock.patch.object(F, 'flash', lambda device, product: False):
+            self.assertEqual(self.run_main('/dev/sda1', '0003'), 1)
+        self.assertEqual(os.listdir(state), ['e661abcd'])
+
+    def test_missing_state_directory_is_fine(self):
+        F.forget_deploys(os.path.join(self.firmware_dir, 'nope'))
+
+
 class TestMountPointParsing(unittest.TestCase):
 
     def test_standard_output_with_trailing_period(self):
