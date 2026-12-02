@@ -543,9 +543,41 @@ function defaultRouteDev(ctx) {
     return m ? m[1] : null;
 }
 
+// Settings a newer version needs that an existing config.yaml lacks, as
+// lines to append: each missing key with its default and the comment above
+// it in config.example.yaml. config.yaml is never regenerated (it holds the
+// operator's edits), so without this an upgrade that adds a key leaves the
+// install broken until someone edits the file by hand.
+function missingConfigLines(existingText, exampleText) {
+    const have = parseFlatYaml(existingText);
+    const out = [];
+    let comments = [];
+    for (const raw of exampleText.split('\n')) {
+        const line = raw.trim();
+        if (line.startsWith('#')) { comments.push(raw); continue; }
+        if (!line) { comments = []; continue; }
+        const key = line.split(':', 1)[0].trim();
+        if (key && !(key in have)) out.push('', ...comments, raw);
+        comments = [];
+    }
+    return out;
+}
+
 function stepConfig(ctx) {
     const c = ctx.cfg;
-    if (ctx.fsx.existsSync(c.configPath)) return { result: 'ok', detail: 'config.yaml present (left alone)' };
+    if (ctx.fsx.existsSync(c.configPath)) {
+        const existing = ctx.fsx.readFileSync(c.configPath, 'utf8');
+        const have = parseFlatYaml(existing);
+        const add = missingConfigLines(existing, renderConfig(ctx, have.BindAddress || '0.0.0.0'));
+        if (!add.length) return { result: 'ok', detail: 'config.yaml present (left alone)' };
+        const keys = add.filter(l => l && !l.trim().startsWith('#')).map(l => l.split(':', 1)[0].trim());
+        const text = existing.replace(/\n*$/, '\n') +
+            '\n# --- added by `remote-serial-pico install` for this version; edit freely -----' +
+            add.join('\n') + '\n';
+        writeIfChanged(ctx.fsx, c.configPath, text, 0o644);
+        ctx.flags.configChanged = true;
+        return { result: 'changed', detail: `config.yaml kept; added new setting(s) with their defaults: ${keys.join(', ')}` };
+    }
     const iface = detectBindInterface(ctx.interfaces(), defaultRouteDev(ctx));
     writeIfChanged(ctx.fsx, c.configPath, renderConfig(ctx, iface || '0.0.0.0'), 0o644);
     ctx.flags.configChanged = true;
@@ -1066,7 +1098,7 @@ module.exports = {
     resolveUser, parseArgs, readInstalledUnit, makeContext,
     fillTemplate, renderConfig, renderUnit, renderedRules, renderFirewall, renderFirewallUnit,
     treeFiles, treeHash, readStamp,
-    packageInstalled, stepAptPackages, stepServiceUser, stepDirectories, stepApp, stepVenv, stepConfig, stepState,
+    packageInstalled, stepAptPackages, stepServiceUser, stepDirectories, stepApp, stepVenv, stepConfig, missingConfigLines, stepState,
     stepUdevRules, stepFirewall, stepService, stepVerify, stepFirmware, listeners, listenState, picoSubnet,
     INSTALL_STEPS, install, doctorChecks, doctor, status, usage, controlSocketPath, readConfig
 };

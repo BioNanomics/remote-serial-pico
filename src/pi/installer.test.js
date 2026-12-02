@@ -369,9 +369,36 @@ test('stepConfig writes config.yaml once with the detected interface and never o
     assert.strictEqual(res.result, 'changed');
     assert.strictEqual(I.parseFlatYaml(fs.readFileSync(ctx.cfg.configPath, 'utf8')).BindAddress, 'wlan0');
     assert.strictEqual(fs.statSync(ctx.cfg.configPath).mode & 0o777, 0o644);
-    fs.writeFileSync(ctx.cfg.configPath, 'TCP_PORT: 6000\n');          // an operator edited it
+    const full = fs.readFileSync(ctx.cfg.configPath, 'utf8');
+    fs.writeFileSync(ctx.cfg.configPath, full.replace(/^TCP_PORT: .*$/m, 'TCP_PORT: 6000'));   // an operator edited it
     assert.strictEqual(I.stepConfig(ctx).result, 'ok');
-    assert.strictEqual(fs.readFileSync(ctx.cfg.configPath, 'utf8'), 'TCP_PORT: 6000\n');
+    assert.strictEqual(I.parseFlatYaml(fs.readFileSync(ctx.cfg.configPath, 'utf8')).TCP_PORT, 6000);
+});
+
+test('on upgrade, stepConfig adds settings the new version needs and keeps every existing value', () => {
+    const d = tmp(); const ctx = ctxIn(d);
+    installedTree(ctx);
+    I.stepConfig(ctx);
+    // A config.yaml from an older version: no ControlSocket, and a value the operator changed.
+    const old = fs.readFileSync(ctx.cfg.configPath, 'utf8')
+        .split('\n').filter(l => !l.startsWith('ControlSocket:')).join('\n')
+        .replace(/^TCP_PORT: .*$/m, 'TCP_PORT: 6000');
+    fs.writeFileSync(ctx.cfg.configPath, old);
+    ctx.flags.configChanged = false;
+
+    const res = I.stepConfig(ctx);
+    assert.strictEqual(res.result, 'changed');
+    assert.match(res.detail, /ControlSocket/);
+    assert.ok(ctx.flags.configChanged, 'the service is restarted to pick the new setting up');
+    const text = fs.readFileSync(ctx.cfg.configPath, 'utf8');
+    assert.ok(text.startsWith(old.replace(/\n*$/, '\n')), 'the existing file is kept as it was, additions go at the end');
+    const y = I.parseFlatYaml(text);
+    assert.strictEqual(y.TCP_PORT, 6000, 'an edited value is never reset');
+    assert.strictEqual(y.ControlSocket, `${ctx.cfg.root}/data/control.sock`);
+    assert.deepStrictEqual(I.CONFIG_KEYS.filter(k => !(k in y)), [], 'doctor finds nothing missing');
+    assert.strictEqual(fs.statSync(ctx.cfg.configPath).mode & 0o777, 0o644);
+
+    assert.strictEqual(I.stepConfig(ctx).result, 'ok', 'a second run adds nothing');
 });
 
 test('stepConfig falls back to the default-route interface, and says so when there is no network at all', () => {
