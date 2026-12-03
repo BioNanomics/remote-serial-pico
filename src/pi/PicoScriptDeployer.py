@@ -593,10 +593,14 @@ def main(argv=None):
         try:
             record_device_key(key_store_path, pico_serial_id, key)
         except OSError as err:
-            log_message(f'ERROR: the board has a new device key but it could not be recorded in {key_store_path}: {err}. '
+            # The key store's path is not logged: CodeQL treats anything read
+            # from the PicoSecrets setting as a secret, and the path is in
+            # config.yaml anyway. err still names the file for the operator.
+            log_message(f'ERROR: the board has a new device key but it could not be recorded in the key store '
+                        f'(PicoSecrets in config.yaml): {err}. '
                         'The server will refuse this board; fix the key store and plug the board in again')
             return 1
-        log_message(f'device key for {pico_serial_id} recorded in {key_store_path}')
+        log_message(f'device key for {pico_serial_id} recorded in the key store (PicoSecrets in config.yaml)')
         remember_deployed(pico_serial_id, deploy_digest(files, settings, key))
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
