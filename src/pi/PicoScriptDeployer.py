@@ -290,7 +290,7 @@ def generate_device_key():
     return secrets.token_hex(32)
 
 
-def record_device_key(secrets_path, pico_serial_id, key_hex):
+def record_device_key(key_store_path, pico_serial_id, key_hex):
     """Record `serial id: key` in the PicoSecrets file, replacing any earlier
     key for that board and keeping everyone else's.
 
@@ -302,7 +302,7 @@ def record_device_key(secrets_path, pico_serial_id, key_hex):
     into place, so PtyServer never reads half a file. A lock on the directory
     keeps two boards plugged in together from losing each other's key.
     """
-    directory, name = os.path.split(secrets_path)
+    directory, name = os.path.split(key_store_path)
     nofollow = getattr(os, 'O_NOFOLLOW', 0)
     dfd = os.open(directory, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | nofollow)
     try:
@@ -316,7 +316,7 @@ def record_device_key(secrets_path, pico_serial_id, key_hex):
         if fd is not None:
             with os.fdopen(fd) as fh:
                 if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                    raise OSError(f'{secrets_path} is not a regular file')
+                    raise OSError(f'{key_store_path} is not a regular file')
                 lines = fh.read().splitlines()
 
         wanted = pico_serial_id.lower()
@@ -344,11 +344,11 @@ def record_device_key(secrets_path, pico_serial_id, key_hex):
         os.close(dfd)
 
 
-def recorded_device_key(secrets_path, pico_serial_id):
+def recorded_device_key(key_store_path, pico_serial_id):
     """The key the PicoSecrets file holds for this board, or None. Read the
     same way record_device_key writes it: through the directory, never
     following a symlink the service user could have planted."""
-    directory, name = os.path.split(secrets_path)
+    directory, name = os.path.split(key_store_path)
     nofollow = getattr(os, 'O_NOFOLLOW', 0)
     dfd = os.open(directory, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | nofollow)
     try:
@@ -358,7 +358,7 @@ def recorded_device_key(secrets_path, pico_serial_id):
             return None
         with os.fdopen(fd) as fh:
             if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                raise OSError(f'{secrets_path} is not a regular file')
+                raise OSError(f'{key_store_path} is not a regular file')
             lines = fh.read().splitlines()
     finally:
         os.close(dfd)
@@ -549,8 +549,8 @@ def main(argv=None):
                     'Refusing to guess a port the server may not be listening on; Pico scripts NOT deployed')
         return 1
     bind = config.get('BindAddress')
-    secrets_path = config.get('PicoSecrets')
-    if not secrets_path:
+    key_store_path = config.get('PicoSecrets')
+    if not key_store_path:
         log_message('No PicoSecrets in config.yaml: there is nowhere to record this board\'s device key, '
                     'and the server refuses a board without one; Pico scripts NOT deployed')
         return 1
@@ -570,7 +570,7 @@ def main(argv=None):
         update_config_json(pico_serial_id, settings, port, get_ip=lambda: address_for_picos(bind))
         files = [os.path.join(PICO_SRC_DIR, name) for name in firmware_files()]
         try:
-            known_key = recorded_device_key(secrets_path, pico_serial_id)
+            known_key = recorded_device_key(key_store_path, pico_serial_id)
             digest = deploy_digest(files, settings, known_key)
         except OSError as err:
             log_message(f'could not read the files to deploy or the key store: {err}')
@@ -591,12 +591,12 @@ def main(argv=None):
         # Only now that the board holds the new key: a failed copy leaves the
         # board and the Pi agreeing on the old one.
         try:
-            record_device_key(secrets_path, pico_serial_id, key)
+            record_device_key(key_store_path, pico_serial_id, key)
         except OSError as err:
-            log_message(f'ERROR: the board has a new device key but it could not be recorded in {secrets_path}: {err}. '
+            log_message(f'ERROR: the board has a new device key but it could not be recorded in {key_store_path}: {err}. '
                         'The server will refuse this board; fix the key store and plug the board in again')
             return 1
-        log_message(f'device key for {pico_serial_id} recorded in {secrets_path}')
+        log_message(f'device key for {pico_serial_id} recorded in {key_store_path}')
         remember_deployed(pico_serial_id, deploy_digest(files, settings, key))
     finally:
         shutil.rmtree(workdir, ignore_errors=True)

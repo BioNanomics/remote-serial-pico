@@ -271,9 +271,9 @@ class TestConfigAndTransfer(unittest.TestCase):
         # record for the server, and it appears in no log.
         key = seen['config']['KEY']
         self.assertRegex(key, r'^[0-9a-f]{64}$')
-        secrets_file = os.path.join(self.tmp.name, 'pico_secrets.yaml')
-        self.assertEqual(open(secrets_file).read(), f"e661abcd: '{key}'\n")
-        self.assertEqual(os.stat(secrets_file).st_mode & 0o777, 0o600)
+        key_store_file = os.path.join(self.tmp.name, 'pico_secrets.yaml')
+        self.assertEqual(open(key_store_file).read(), f"e661abcd: '{key}'\n")
+        self.assertEqual(os.stat(key_store_file).st_mode & 0o777, 0o600)
         self.assertNotIn(key, logged)
         self.assertIn('device key for e661abcd recorded', logged)
 
@@ -296,9 +296,9 @@ class TestConfigAndTransfer(unittest.TestCase):
 
     def _conf(self):
         conf = os.path.join(self.tmp.name, 'config.yaml')
-        self.secrets = os.path.join(self.tmp.name, 'pico_secrets.yaml')
+        self.key_store = os.path.join(self.tmp.name, 'pico_secrets.yaml')
         with open(conf, 'w') as fh:
-            fh.write(f"TCP_PORT: 6001\nBindAddress: '10.42.0.1'\nDeployerLog: '{self.log}'\nPicoSecrets: '{self.secrets}'\n"
+            fh.write(f"TCP_PORT: 6001\nBindAddress: '10.42.0.1'\nDeployerLog: '{self.log}'\nPicoSecrets: '{self.key_store}'\n"
                      f"DeployState: '{os.path.join(self.tmp.name, 'deployed')}'\n")
         return conf
 
@@ -312,7 +312,7 @@ class TestConfigAndTransfer(unittest.TestCase):
         os.remove(os.path.join(self.tmp.name, 'deployed', 'e661aaaa'))   # how the README forces a deploy
         _, a2 = self._provision(conf, 'e661aaaa')
         self.assertNotEqual(a1['KEY'], a2['KEY'], 'a deploy replaces the key')
-        self.assertEqual(open(self.secrets).read(), f"e661bbbb: '{b1['KEY']}'\ne661aaaa: '{a2['KEY']}'\n")
+        self.assertEqual(open(self.key_store).read(), f"e661bbbb: '{b1['KEY']}'\ne661aaaa: '{a2['KEY']}'\n")
 
     def test_the_key_is_random_not_derived_from_the_serial_id_or_the_wifi_password(self):
         keys = {D.generate_device_key() for _ in range(50)}
@@ -331,7 +331,7 @@ class TestConfigAndTransfer(unittest.TestCase):
         failing = mock.Mock(side_effect=D.subprocess.CalledProcessError(1, 'rshell'))
         code, _ = self._provision(conf, 'e661aaaa', cp=failing)
         self.assertEqual(code, 1)
-        self.assertEqual(open(self.secrets).read(), f"e661aaaa: '{first['KEY']}'\n",
+        self.assertEqual(open(self.key_store).read(), f"e661aaaa: '{first['KEY']}'\n",
                          'the board still holds the old key, so the Pi must too')
 
     def test_without_a_key_store_nothing_is_deployed(self):
@@ -400,7 +400,7 @@ class TestSkipUnchangedDeploy(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         d = self.tmp.name
         self.state = os.path.join(d, 'deployed')
-        self.secrets = os.path.join(d, 'pico_secrets.yaml')
+        self.key_store = os.path.join(d, 'pico_secrets.yaml')
         src = os.path.join(d, 'pico')
         os.mkdir(src)
         self.files = {}
@@ -414,7 +414,7 @@ class TestSkipUnchangedDeploy(unittest.TestCase):
         self.conf = os.path.join(d, 'config.yaml')
         with open(self.conf, 'w') as fh:
             fh.write(f"TCP_PORT: 50000\nDeployerLog: '{os.path.join(d, 'deployer.log')}'\n"
-                     f"DeployState: '{self.state}'\nPicoSecrets: '{self.secrets}'\n")
+                     f"DeployState: '{self.state}'\nPicoSecrets: '{self.key_store}'\n")
         # What update_config_json would write for this board: WiFi and address.
         self.wifi = 'office'
         self.calls = []
@@ -455,7 +455,7 @@ class TestSkipUnchangedDeploy(unittest.TestCase):
         return open(os.path.join(self.tmp.name, 'deployer.log')).read()
 
     def _key_on_record(self, serial='e661abcd'):
-        return D.recorded_device_key(self.secrets, serial)
+        return D.recorded_device_key(self.key_store, serial)
 
     def test_first_plug_in_copies_resets_and_records_the_key_it_sent(self):
         self.assertEqual(self.run_main(), 0)
@@ -481,7 +481,7 @@ class TestSkipUnchangedDeploy(unittest.TestCase):
     def test_key_removed_from_the_store_means_a_new_deploy_and_a_new_key(self):
         self.run_main()
         first = self._key_on_record()
-        with open(self.secrets, 'w') as fh:
+        with open(self.key_store, 'w') as fh:
             fh.write('')
         self.calls.clear()
         self.run_main()
