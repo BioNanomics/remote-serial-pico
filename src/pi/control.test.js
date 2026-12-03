@@ -165,7 +165,7 @@ test('ctl explains a missing or forbidden socket instead of printing a stack tra
     assert.match(r.err, /is ptyserver\.service running\?/);
 });
 
-test('a listen client that stops reading is dropped instead of growing the server', () => {
+test('a listen client that stops reading is dropped once instead of growing the server', async () => {
     const { EventEmitter } = require('node:events');
     const log = [];
     const srv = new ControlServer({ log: (lvl, msg) => log.push(msg) });
@@ -174,7 +174,8 @@ test('a listen client that stops reading is dropped instead of growing the serve
         destroyed: false, writableLength: 0, written: 0,
         write(line) { this.written += line.length; },
         end() {},
-        destroy() { this.destroyed = true; this.emit('close'); },
+        // Like a real socket: 'close' comes on a later tick, not inside destroy().
+        destroy() { this.destroyed = true; setImmediate(() => this.emit('close')); },
     });
     srv.listen(client, 'B', 'control: listen {} for "B"');
     srv.tap('B', 'from-device', Buffer.from('ok'));
@@ -182,6 +183,10 @@ test('a listen client that stops reading is dropped instead of growing the serve
     client.writableLength = MAX_LISTEN_BACKLOG + 1;     // the reader went to sleep
     srv.tap('B', 'from-device', Buffer.from('more'));
     assert.strictEqual(client.destroyed, true);
-    assert.strictEqual(srv.listeners.has('B'), false, 'and its listener is gone');
-    assert.ok(log.some(l => /stopped reading/.test(l)));
+    // Traffic that arrives before 'close' must not drop (and log) it again.
+    srv.tap('B', 'to-device', Buffer.from('still coming'));
+    srv.tap('B', 'from-device', Buffer.from('and more'));
+    assert.strictEqual(log.filter(l => /stopped reading/.test(l)).length, 1, 'the drop is logged once');
+    await new Promise((r) => setImmediate(r));
+    assert.strictEqual(srv.listeners.has('B'), false, 'and its listener is gone once it closes');
 });

@@ -131,6 +131,7 @@ class ControlServer {
     listen(client, name, what) {
         const { log } = this.options;
         const fn = (direction, buf) => {
+            if (client.destroyed) return;   // already dropped; 'close' removes this listener on a later tick
             // A listener that stopped reading (paused pager, Ctrl-Z) must not grow the server's memory.
             if (client.writableLength > MAX_LISTEN_BACKLOG) {
                 log('warn', `${what} => dropped: the listener stopped reading (over ${MAX_LISTEN_BACKLOG} bytes waiting)`);
