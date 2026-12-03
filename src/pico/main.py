@@ -15,9 +15,10 @@ from net_util import (safe_decode, send_all, firmware_hash, Backoff,
 # Reported to the Pi in REGISTER (docs/protocol.md), together with a hash of
 # every firmware file on this board (firmware.json lists them), so
 # `remote-serial-pico status` and the logs can say which firmware each board
-# runs without anyone walking over to it. Bump on every change that ships to
-# a board.
-FIRMWARE_VERSION = '1.2.0'
+# runs without anyone walking over to it. Bumped on main once a change that
+# ships to a board is merged, not in the pull request (the hash already tells
+# unreleased builds apart).
+FIRMWARE_VERSION = '1.1.0'
 FIRMWARE_HASH = firmware_hash()
 
 # Load network configuration
