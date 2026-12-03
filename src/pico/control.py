@@ -115,8 +115,11 @@ class ControlHandler:
         save = args.get('save', False)
         if not isinstance(save, bool):
             raise ValueError('save must be true or false')
-        self.board.apply_uart(new)
-        self.uart = new
+        # Save first: if writing to flash fails, the command fails and the link
+        # is left as it was, so nobody believes a change happened that did not
+        # (review of #35).
         if save:
             self.board.save_uart(new)
+        self.board.apply_uart(new)
+        self.uart = new
         return {'uart': describe_uart(new), 'saved': save}

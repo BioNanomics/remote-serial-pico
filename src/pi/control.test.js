@@ -3,7 +3,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { ControlServer, COMMANDS } = require('./control.js');
+const { ControlServer, COMMANDS, MAX_LISTEN_BACKLOG } = require('./control.js');
 const ctl = require('./ctl.js');
 
 // Short on purpose: a Unix socket path may be at most ~100 bytes.
@@ -163,4 +163,25 @@ test('ctl explains a missing or forbidden socket instead of printing a stack tra
     const r = await runCtl(['B', 'status'], path.join(os.tmpdir(), 'rc-does-not-exist.sock'));
     assert.strictEqual(r.code, 1);
     assert.match(r.err, /is ptyserver\.service running\?/);
+});
+
+test('a listen client that stops reading is dropped instead of growing the server', () => {
+    const { EventEmitter } = require('node:events');
+    const log = [];
+    const srv = new ControlServer({ log: (lvl, msg) => log.push(msg) });
+    const client = new EventEmitter();
+    Object.assign(client, {
+        destroyed: false, writableLength: 0, written: 0,
+        write(line) { this.written += line.length; },
+        end() {},
+        destroy() { this.destroyed = true; this.emit('close'); },
+    });
+    srv.listen(client, 'B', 'control: listen {} for "B"');
+    srv.tap('B', 'from-device', Buffer.from('ok'));
+    assert.strictEqual(client.destroyed, false, 'a client that keeps up stays connected');
+    client.writableLength = MAX_LISTEN_BACKLOG + 1;     // the reader went to sleep
+    srv.tap('B', 'from-device', Buffer.from('more'));
+    assert.strictEqual(client.destroyed, true);
+    assert.strictEqual(srv.listeners.has('B'), false, 'and its listener is gone');
+    assert.ok(log.some(l => /stopped reading/.test(l)));
 });

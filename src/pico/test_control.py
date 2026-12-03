@@ -84,7 +84,7 @@ class TestControlHandler(unittest.TestCase):
                          'nothing is written to flash: a power cycle brings back the old settings')
         ok, result = self.h.handle('uart_set', {'baud': 4800, 'parity': 'E', 'save': True})
         self.assertEqual(result, {'uart': '4800 8E1', 'saved': True})
-        self.assertEqual([c[0] for c in self.board.calls], ['apply', 'apply', 'save'])
+        self.assertEqual([c[0] for c in self.board.calls], ['apply', 'save', 'apply'])
         self.assertEqual(self.board.calls[-1][1], {'baud': 4800, 'bits': 8, 'parity': 0, 'stop': 1})
 
     def test_a_bad_uart_setting_changes_nothing(self):
@@ -99,6 +99,15 @@ class TestControlHandler(unittest.TestCase):
             ok, msg = self.h.handle(cmd, {})
             self.assertFalse(ok, repr(cmd))
         self.assertEqual(self.board.calls, [])
+
+    def test_a_failed_save_leaves_the_link_unchanged(self):
+        def full_flash(settings):
+            raise OSError(28, 'no space left')
+        self.board.save_uart = full_flash
+        ok, msg = self.h.handle('uart_set', {'baud': 9600, 'save': True})
+        self.assertFalse(ok)
+        self.assertEqual(self.board.calls, [], 'the UART was not retuned')
+        self.assertEqual(self.h.handle('status', {})[1]['uart'], '19200 8N1')
 
     def test_a_command_that_blows_up_is_reported_not_raised(self):
         self.board.apply_uart = lambda settings: 1 / 0

@@ -31,6 +31,9 @@ const COMMANDS = Object.freeze({
 
 const MAX_REQUEST = 4096;
 
+// Most a `listen` client may have waiting unread before it is dropped (review of #35).
+const MAX_LISTEN_BACKLOG = 1024 * 1024;
+
 class ControlServer {
     // options:
     //   socketPath                where to listen
@@ -127,7 +130,14 @@ class ControlServer {
     // have seen anyway.
     listen(client, name, what) {
         const { log } = this.options;
-        const fn = (direction, buf) => this.reply(client, { dir: direction, hex: Buffer.from(buf).toString('hex') }, true);
+        const fn = (direction, buf) => {
+            // A listener that stopped reading (paused pager, Ctrl-Z) must not grow the server's memory.
+            if (client.writableLength > MAX_LISTEN_BACKLOG) {
+                log('warn', `${what} => dropped: the listener stopped reading (over ${MAX_LISTEN_BACKLOG} bytes waiting)`);
+                return client.destroy();
+            }
+            this.reply(client, { dir: direction, hex: Buffer.from(buf).toString('hex') }, true);
+        };
         if (!this.listeners.has(name)) this.listeners.set(name, new Set());
         this.listeners.get(name).add(fn);
         log('info', `${what} => ok, streaming until the client disconnects`);
@@ -144,4 +154,4 @@ class ControlServer {
     }
 }
 
-module.exports = { ControlServer, COMMANDS };
+module.exports = { ControlServer, COMMANDS, MAX_LISTEN_BACKLOG };
