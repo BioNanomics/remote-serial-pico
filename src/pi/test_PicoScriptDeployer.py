@@ -237,7 +237,8 @@ class TestConfigAndTransfer(unittest.TestCase):
         log = os.path.join(self.tmp.name, 'from-config.log')
         conf = os.path.join(self.tmp.name, 'config.yaml')
         with open(conf, 'w') as fh:
-            fh.write(f"TCP_PORT: 6001\nBindAddress: '10.42.0.1'\nDeployerLog: '{log}'\n")
+            fh.write(f"TCP_PORT: 6001\nBindAddress: '10.42.0.1'\nDeployerLog: '{log}'\n"
+                     f"PicoSecrets: '{os.path.join(self.tmp.name, 'pico_secrets.yaml')}'\n")
         seen = {}
 
         def fake_cp(cmd, **kw):
@@ -260,9 +261,88 @@ class TestConfigAndTransfer(unittest.TestCase):
                          (6001, '10.42.0.1', 'e661abcd'))
         self.assertEqual(seen['mode'], 0o700)
         self.assertFalse(os.path.exists(seen['dir']), 'the directory holding the WiFi password must be removed')
-        self.assertEqual([os.path.basename(x) for x in seen['cmd'][4:-1]], ['main.py', 'net_util.py', 'frame.py', 'config.json'])
+        self.assertEqual([os.path.basename(x) for x in seen['cmd'][4:-1]],
+                         ['firmware.json', 'main.py', 'net_util.py', 'frame.py', 'auth.py', 'config.json'])
         self.assertTrue(all(os.path.isfile(x) for x in seen['cmd'][4:-2]), 'firmware files are found next to the script')
-        self.assertIn('Pico detected', open(log).read())
+        logged = open(log).read()
+        self.assertIn('Pico detected', logged)
+
+        # Phase D: the board got a fresh 256-bit key, the same key is on
+        # record for the server, and it appears in no log.
+        key = seen['config']['KEY']
+        self.assertRegex(key, r'^[0-9a-f]{64}$')
+        key_store_file = os.path.join(self.tmp.name, 'pico_secrets.yaml')
+        self.assertEqual(open(key_store_file).read(), f"e661abcd: '{key}'\n")
+        self.assertEqual(os.stat(key_store_file).st_mode & 0o777, 0o600)
+        self.assertNotIn(key, logged)
+        self.assertIn('device key for e661abcd recorded', logged)
+
+    def _provision(self, conf, serial='e661abcd', cp=None):
+        seen = {}
+
+        def fake_cp(cmd, **kw):
+            seen['config'] = json.load(open(cmd[-2]))
+            return 0
+        old_log = D.LOG_PATH
+        try:
+            with mock.patch.object(D.subprocess, 'check_call', cp or fake_cp), \
+                 mock.patch.object(D, 'reset_pico', lambda port: True), \
+                 mock.patch.object(D, 'wait_for_network',
+                                   lambda run, timeout, get_ip=None: ('PicoNet', 'pw', 'hostapd', '10.42.0.1')):
+                code = D.main(['--config', conf, '/dev/ttyACM0', '2e8a', '0005', serial])
+        finally:
+            D.LOG_PATH = old_log
+        return code, seen.get('config')
+
+    def _conf(self):
+        conf = os.path.join(self.tmp.name, 'config.yaml')
+        self.key_store = os.path.join(self.tmp.name, 'pico_secrets.yaml')
+        with open(conf, 'w') as fh:
+            fh.write(f"TCP_PORT: 6001\nBindAddress: '10.42.0.1'\nDeployerLog: '{self.log}'\nPicoSecrets: '{self.key_store}'\n"
+                     f"DeployState: '{os.path.join(self.tmp.name, 'deployed')}'\n")
+        return conf
+
+    def test_every_board_gets_its_own_key_and_a_forced_redeploy_rotates_it(self):
+        conf = self._conf()
+        _, a1 = self._provision(conf, 'e661aaaa')
+        _, b1 = self._provision(conf, 'e661bbbb')
+        self.assertNotEqual(a1['KEY'], b1['KEY'], 'per-device, not fleet-wide')
+        _, unchanged = self._provision(conf, 'e661aaaa')
+        self.assertIsNone(unchanged, 'an unchanged board is left alone, key and all')
+        os.remove(os.path.join(self.tmp.name, 'deployed', 'e661aaaa'))   # how the README forces a deploy
+        _, a2 = self._provision(conf, 'e661aaaa')
+        self.assertNotEqual(a1['KEY'], a2['KEY'], 'a deploy replaces the key')
+        self.assertEqual(open(self.key_store).read(), f"e661bbbb: '{b1['KEY']}'\ne661aaaa: '{a2['KEY']}'\n")
+
+    def test_the_key_is_random_not_derived_from_the_serial_id_or_the_wifi_password(self):
+        keys = {D.generate_device_key() for _ in range(50)}
+        self.assertEqual(len(keys), 50)
+        for k in keys:
+            self.assertEqual(len(bytes.fromhex(k)), 32)
+        conf = self._conf()
+        _, board = self._provision(conf, 'e661aaaa')
+        self.assertNotIn('e661aaaa', board['KEY'])
+        self.assertNotEqual(board['KEY'], board['WIFI_PASSWORD'])
+
+    def test_a_failed_copy_leaves_the_recorded_key_alone(self):
+        conf = self._conf()
+        _, first = self._provision(conf, 'e661aaaa')
+        os.remove(os.path.join(self.tmp.name, 'deployed', 'e661aaaa'))   # force a deploy
+        failing = mock.Mock(side_effect=D.subprocess.CalledProcessError(1, 'rshell'))
+        code, _ = self._provision(conf, 'e661aaaa', cp=failing)
+        self.assertEqual(code, 1)
+        self.assertEqual(open(self.key_store).read(), f"e661aaaa: '{first['KEY']}'\n",
+                         'the board still holds the old key, so the Pi must too')
+
+    def test_without_a_key_store_nothing_is_deployed(self):
+        conf = os.path.join(self.tmp.name, 'config.yaml')
+        with open(conf, 'w') as fh:
+            fh.write(f"TCP_PORT: 6001\nDeployerLog: '{self.log}'\n")
+        with mock.patch.object(D.subprocess, 'check_call') as cc:
+            self.assertEqual(D.main(['--config', conf, '/dev/ttyACM0', '2e8a', '0005', 'e661abcd']), 1)
+        cc.assert_not_called()
+        self.assertIn('No PicoSecrets', self._log())
+
 
     def test_transfer_reports_failure_honestly(self):
         with mock.patch.object(D.subprocess, 'check_call', side_effect=D.subprocess.CalledProcessError(1, 'rshell')):
@@ -313,41 +393,50 @@ class TestDeployStateLocation(unittest.TestCase):
 
 class TestSkipUnchangedDeploy(unittest.TestCase):
     """A watchdog reset, main.py's own machine.reset() and every Pi boot
-    re-enumerate the board; none of them may redeploy and reset it again."""
+    re-enumerate the board; none of them may redeploy and reset it again --
+    nor hand it a new device key."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         d = self.tmp.name
         self.state = os.path.join(d, 'deployed')
+        self.key_store = os.path.join(d, 'pico_secrets.yaml')
         src = os.path.join(d, 'pico')
         os.mkdir(src)
         self.files = {}
-        for name in D.PICO_FILES:
+        for name in ('main.py', 'net_util.py'):
             path = os.path.join(src, name)
             with open(path, 'w') as fh:
                 fh.write(f'# {name}\n')
             self.files[name] = path
+        with open(os.path.join(src, 'firmware.json'), 'w') as fh:
+            json.dump({'files': ['main.py', 'net_util.py']}, fh)
         self.conf = os.path.join(d, 'config.yaml')
         with open(self.conf, 'w') as fh:
             fh.write(f"TCP_PORT: 50000\nDeployerLog: '{os.path.join(d, 'deployer.log')}'\n"
-                     f"DeployState: '{self.state}'\n")
+                     f"DeployState: '{self.state}'\nPicoSecrets: '{self.key_store}'\n")
         # What update_config_json would write for this board: WiFi and address.
-        self.board_config = '{"WIFI_SSID": "office"}'
+        self.wifi = 'office'
         self.calls = []
+        self.sent = []          # the config.json each copy put on the board
         self.copy_ok = self.reset_ok = True
 
-        def write_board_config(serial, path, port, **kw):
+        def write_settings(serial, path, port, **kw):
             with open(path, 'w') as fh:
-                fh.write(self.board_config)
+                json.dump({'WIFI_SSID': self.wifi, 'PICO_ID': serial}, fh)
             return True
+
+        def copy(port, config_path):
+            self.calls.append('copy')
+            self.sent.append(json.load(open(config_path)))
+            return self.copy_ok
 
         self.patches = [
             mock.patch.object(D, 'LOG_PATH', D.LOG_PATH),
             mock.patch.object(D, 'DEPLOY_STATE_DIR', D.DEPLOY_STATE_DIR),
             mock.patch.object(D, 'PICO_SRC_DIR', src),
-            mock.patch.object(D, 'update_config_json', write_board_config),
-            mock.patch.object(D, 'transfer_script_to_pico',
-                              lambda port, config_path: self.calls.append('copy') or self.copy_ok),
+            mock.patch.object(D, 'update_config_json', write_settings),
+            mock.patch.object(D, 'transfer_script_to_pico', copy),
             mock.patch.object(D, 'reset_pico',
                               lambda port: self.calls.append('reset') or self.reset_ok),
         ]
@@ -365,25 +454,53 @@ class TestSkipUnchangedDeploy(unittest.TestCase):
     def _log(self):
         return open(os.path.join(self.tmp.name, 'deployer.log')).read()
 
-    def test_first_plug_in_copies_and_resets(self):
+    def _key_on_record(self, serial='e661abcd'):
+        return D.recorded_device_key(self.key_store, serial)
+
+    def test_first_plug_in_copies_resets_and_records_the_key_it_sent(self):
         self.assertEqual(self.run_main(), 0)
         self.assertEqual(self.calls, ['copy', 'reset'])
-
-    def test_deploy_state_from_config_yaml_is_where_the_record_goes(self):
-        self.run_main()
+        self.assertRegex(self.sent[0]['KEY'], r'^[0-9a-f]{64}$')
+        self.assertEqual(self._key_on_record(), self.sent[0]['KEY'])
         self.assertEqual(os.listdir(self.state), ['e661abcd'])
 
-    def test_re_enumeration_with_nothing_changed_leaves_the_board_alone(self):
+    def test_re_enumeration_with_nothing_changed_leaves_the_board_and_its_key_alone(self):
         self.run_main()
+        key = self._key_on_record()
         self.calls.clear()
         self.assertEqual(self.run_main(), 0)
-        self.assertEqual(self.calls, [])
+        self.assertEqual(self.calls, [], 'a new key every time would deploy, reset and re-enumerate forever')
+        self.assertEqual(self._key_on_record(), key)
         self.assertIn('leaving it alone', self._log())
+
+    def test_the_deploy_record_does_not_contain_the_key(self):
+        self.run_main()
+        record = open(os.path.join(self.state, 'e661abcd')).read()
+        self.assertNotIn(self._key_on_record(), record)
+
+    def test_key_removed_from_the_store_means_a_new_deploy_and_a_new_key(self):
+        self.run_main()
+        first = self._key_on_record()
+        with open(self.key_store, 'w') as fh:
+            fh.write('')
+        self.calls.clear()
+        self.run_main()
+        self.assertEqual(self.calls, ['copy', 'reset'])
+        self.assertNotEqual(self._key_on_record(), first)
+        self.assertEqual(self._key_on_record(), self.sent[-1]['KEY'])
+
+    def test_a_redeploy_rotates_the_key(self):
+        self.run_main()
+        first = self._key_on_record()
+        self.wifi = 'other'
+        self.run_main()
+        self.assertNotEqual(self._key_on_record(), first)
+        self.assertEqual(self._key_on_record(), self.sent[-1]['KEY'])
 
     def test_new_wifi_or_address_in_config_redeploys(self):
         self.run_main()
         self.calls.clear()
-        self.board_config = '{"WIFI_SSID": "other"}'
+        self.wifi = 'other'
         self.run_main()
         self.assertEqual(self.calls, ['copy', 'reset'])
 
@@ -395,9 +512,13 @@ class TestSkipUnchangedDeploy(unittest.TestCase):
         self.run_main()
         self.assertEqual(self.calls, ['copy', 'reset'])
 
-    def test_failed_copy_is_retried_on_the_next_plug_in(self):
+    def test_failed_copy_keeps_the_old_key_and_is_retried_on_the_next_plug_in(self):
+        self.run_main()
+        key = self._key_on_record()
+        self.wifi = 'other'
         self.copy_ok = False
         self.assertEqual(self.run_main(), 1)
+        self.assertEqual(self._key_on_record(), key, 'the board still holds the old key')
         self.copy_ok = True
         self.calls.clear()
         self.run_main()
@@ -417,10 +538,51 @@ class TestSkipUnchangedDeploy(unittest.TestCase):
         self.calls.clear()
         self.run_main(serial='e661beef', port='/dev/ttyACM1')
         self.assertEqual(self.calls, ['copy', 'reset'])
+        self.assertNotEqual(self._key_on_record('e661beef'), self._key_on_record('e661abcd'))
 
     def test_serial_cannot_escape_the_state_directory(self):
         D.remember_deployed('../../etc/passwd', 'abc', state_dir=self.state)
         self.assertEqual(os.listdir(self.state), ['etcpasswd'])
+
+
+class TestRecordDeviceKey(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, 'pico_secrets.yaml')
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_keeps_comments_and_other_boards_and_is_always_0600(self):
+        with open(self.path, 'w') as fh:
+            fh.write("# header\nE661AAAA: 'old'\ne661bbbb: 'bbbb'\n")
+        os.chmod(self.path, 0o644)
+        D.record_device_key(self.path, 'e661aaaa', 'new')
+        self.assertEqual(open(self.path).read(), "# header\ne661bbbb: 'bbbb'\ne661aaaa: 'new'\n")
+        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
+        self.assertEqual(os.listdir(self.tmp.name), ['pico_secrets.yaml'], 'no temp file left behind')
+
+    def test_creates_the_file_if_it_is_missing(self):
+        D.record_device_key(self.path, 'e661aaaa', 'k')
+        self.assertEqual(open(self.path).read(), "e661aaaa: 'k'\n")
+
+    def test_never_reads_or_writes_through_a_symlink(self):
+        # Root runs this in a directory the service user owns. A symlink there
+        # must not make root read or overwrite another file.
+        victim = os.path.join(self.tmp.name, 'victim')
+        with open(victim, 'w') as fh:
+            fh.write('root:secret-hash\n')
+        os.symlink(victim, self.path)
+        with self.assertRaises(OSError):
+            D.record_device_key(self.path, 'e661aaaa', 'k')
+        self.assertEqual(open(victim).read(), 'root:secret-hash\n')
+        self.assertTrue(os.path.islink(self.path))
+
+    def test_firmware_files_come_from_the_manifest(self):
+        self.assertEqual(D.firmware_files(), ['firmware.json', 'main.py', 'net_util.py', 'frame.py', 'auth.py'])
+        for name in D.firmware_files():
+            self.assertTrue(os.path.isfile(os.path.join(D.PICO_SRC_DIR, name)), name)
 
 
 if __name__ == '__main__':
