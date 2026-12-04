@@ -99,11 +99,12 @@ What it means:
 - **Option B as specified does not exist on this firmware**: CTR mode would
   have to be built in Python from ECB (a Python XOR per byte per frame) or the
   design changed to CBC with padding. Either way it is more of our own crypto.
-- **Option A fits, with less headroom.** One session needs about 23 KB. With
-  the full firmware running, `ctl status` reported 35–52 KB free in the #35 and
-  #36 bench tests, so TLS should fit; the next step is to measure exactly that
-  (the real `main.py` relaying over TLS), including the peak during the
-  handshake.
+- **Option A fits, with plenty of room.** One open session holds about 23 KB
+  and a handshake needs about 35–45 KB at its peak, against about 141 KB free
+  with the whole firmware loaded (measured below). An earlier note here read
+  `ctl status`'s free-memory figure as the headroom; that figure is
+  `gc.mem_free()` without a collection first, so it includes uncollected
+  garbage and swings by tens of KB from one reading to the next.
 - **The board has no clock**, so a certificate checked against dates is refused
   after every start. Fix without a clock: issue the Pi's certificate with a
   validity window that starts long before the board's default date (for
@@ -111,6 +112,26 @@ What it means:
   board (written into `config.json` over USB at provisioning, next to the
   device key), so dates do not matter for security.
 - 1.5 s per handshake is paid on each (re)connect, not per frame.
+
+### The real firmware over TLS (2026-12-04)
+
+The board's own `main.py`, unchanged except that the TCP socket is wrapped in
+TLS right after `connect()` (run with `mpremote run`, nothing written to the
+board), talking to a TLS proxy on the bench Pi in front of the real PtyServer:
+
+| What | Result |
+| --- | --- |
+| Handshake inside the running firmware | 1,753 ms; free heap (after a collection) **141,264 → 117,968** bytes |
+| Phase D handshake inside TLS | registered and authenticated as usual (the Pi proved it holds the key) |
+| Heartbeat and relay | PING/PONG; the loopback relayed all 256 byte values and a 1 KB burst |
+| Packet capture on the Pi's WiFi (`tcpdump`, port of the TLS link) with a marker phrase sent through the serial link three times | marker found **0** times (encrypted) |
+| Control: capture of the unencrypted hop inside the Pi (proxy → PtyServer) | marker found **6** times (3 sent, 3 echoed), so the capture method sees plain text when there is any |
+| Certificate valid 2000-01-01 to 2099-12-31, board clock **not** set | accepted: the no-clock fix works |
+| SSL socket API on the board | `send`, `recv`, `sendall`, `read`, `write`, `setblocking`, `close`; `select.poll` works; **no `settimeout`** (the timeout set on the plain socket before `connect()` still applies) |
+
+Peak heap during a handshake, found by filling the heap with ballast before
+connecting (firmware modules loaded): handshake and a 512-byte echo **succeed
+with 45 KB free** and **fail with 35 KB free** (`OSError(12)`, out of memory).
 
 **Recommendation: option A (TLS)**, keeping the Phase D handshake and frame tags
 inside it (device identity and the one-board-one-key property stay exactly as
