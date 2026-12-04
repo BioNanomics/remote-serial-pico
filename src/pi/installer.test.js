@@ -369,9 +369,36 @@ test('stepConfig writes config.yaml once with the detected interface and never o
     assert.strictEqual(res.result, 'changed');
     assert.strictEqual(I.parseFlatYaml(fs.readFileSync(ctx.cfg.configPath, 'utf8')).BindAddress, 'wlan0');
     assert.strictEqual(fs.statSync(ctx.cfg.configPath).mode & 0o777, 0o644);
-    fs.writeFileSync(ctx.cfg.configPath, 'TCP_PORT: 6000\n');          // an operator edited it
+    const full = fs.readFileSync(ctx.cfg.configPath, 'utf8');
+    fs.writeFileSync(ctx.cfg.configPath, full.replace(/^TCP_PORT: .*$/m, 'TCP_PORT: 6000'));   // an operator edited it
     assert.strictEqual(I.stepConfig(ctx).result, 'ok');
-    assert.strictEqual(fs.readFileSync(ctx.cfg.configPath, 'utf8'), 'TCP_PORT: 6000\n');
+    assert.strictEqual(I.parseFlatYaml(fs.readFileSync(ctx.cfg.configPath, 'utf8')).TCP_PORT, 6000);
+});
+
+test('on upgrade, stepConfig adds settings the new version needs and keeps every existing value', () => {
+    const d = tmp(); const ctx = ctxIn(d);
+    installedTree(ctx);
+    I.stepConfig(ctx);
+    // A config.yaml from an older version: no ControlSocket, and a value the operator changed.
+    const old = fs.readFileSync(ctx.cfg.configPath, 'utf8')
+        .split('\n').filter(l => !l.startsWith('ControlSocket:')).join('\n')
+        .replace(/^TCP_PORT: .*$/m, 'TCP_PORT: 6000');
+    fs.writeFileSync(ctx.cfg.configPath, old);
+    ctx.flags.configChanged = false;
+
+    const res = I.stepConfig(ctx);
+    assert.strictEqual(res.result, 'changed');
+    assert.match(res.detail, /ControlSocket/);
+    assert.ok(ctx.flags.configChanged, 'the service is restarted to pick the new setting up');
+    const text = fs.readFileSync(ctx.cfg.configPath, 'utf8');
+    assert.ok(text.startsWith(old.replace(/\n*$/, '\n')), 'the existing file is kept as it was, additions go at the end');
+    const y = I.parseFlatYaml(text);
+    assert.strictEqual(y.TCP_PORT, 6000, 'an edited value is never reset');
+    assert.strictEqual(y.ControlSocket, `${ctx.cfg.root}/data/control.sock`);
+    assert.deepStrictEqual(I.CONFIG_KEYS.filter(k => !(k in y)), [], 'doctor finds nothing missing');
+    assert.strictEqual(fs.statSync(ctx.cfg.configPath).mode & 0o777, 0o644);
+
+    assert.strictEqual(I.stepConfig(ctx).result, 'ok', 'a second run adds nothing');
 });
 
 test('stepConfig falls back to the default-route interface, and says so when there is no network at all', () => {
@@ -654,6 +681,11 @@ test('install stops at a service that does not come up instead of reporting succ
 
 function doctorOn(d, answers = {}, extra = {}) {
     const { ctx } = fullInstall(d);
+    // The server creates the control socket when it starts; stand in for it.
+    const sockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-'));
+    const ctlSock = path.join(sockDir, 'c.sock');
+    require('node:child_process').spawnSync(process.execPath, ['-e', "require('net').createServer().listen(process.argv[1], () => { require('fs').chmodSync(process.argv[1], 0o660); process.exit(0); })", ctlSock]);
+    fs.writeFileSync(ctx.cfg.configPath, fs.readFileSync(ctx.cfg.configPath, 'utf8').replace(/^ControlSocket: .*$/m, `ControlSocket: '${ctlSock}'`));
     // /dev/log does not exist on every machine that runs these tests.
     const sock = path.join(d, 'dev-log'); fs.writeFileSync(sock, '');
     fs.writeFileSync(ctx.cfg.configPath, fs.readFileSync(ctx.cfg.configPath, 'utf8').replace("SyslogDir: '/dev/log'", `SyslogDir: '${sock}'`));
@@ -753,6 +785,21 @@ test('doctor loads node-pty under the node named in the unit, not the one runnin
     assert.match(ch.detail, /\/opt\/node20\/bin\/node: NODE_MODULE_VERSION 115/);
 });
 
+test('doctor flags a missing control socket, and one that is open to everyone', () => {
+    const d = tmp();
+    const { ctx } = doctorOn(d);
+    const sock = I.parseFlatYaml(fs.readFileSync(ctx.cfg.configPath, 'utf8')).ControlSocket;
+    assert.strictEqual(I.doctorChecks(ctx).find(c => c.name === 'control socket').ok, true);
+    fs.chmodSync(sock, 0o666);
+    let ch = I.doctorChecks(ctx).find(c => c.name === 'control socket');
+    assert.strictEqual(ch.ok, false);
+    assert.match(ch.detail, /open to everyone/);
+    fs.rmSync(sock);
+    ch = I.doctorChecks(ctx).find(c => c.name === 'control socket');
+    assert.strictEqual(ch.ok, false);
+    assert.match(ch.hint, /systemctl restart/);
+});
+
 test('doctor notices a udev rule that was edited or removed, and an app that is older than the package', () => {
     const d = tmp();
     const { ctx } = doctorOn(d);
@@ -828,5 +875,5 @@ test('dependencies are locked in the file npm actually ships, and node-pty is pi
 });
 
 test('usage names the three commands and the options', () => {
-    for (const w of ['install', 'doctor', 'status', '--root', '--firewall', '--firmware-from', I.DEFAULT_ROOT]) assert.ok(I.usage().includes(w), w);
+    for (const w of ['install', 'doctor', 'status', 'ctl <name>', 'uart set', '--root', '--firewall', '--firmware-from', I.DEFAULT_ROOT]) assert.ok(I.usage().includes(w), w);
 });

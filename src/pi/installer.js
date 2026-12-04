@@ -60,7 +60,7 @@ const SYSTEM = Object.freeze({
     aptPackages: ['python3', 'python3-venv', 'python3-pip', 'build-essential', 'udisks2']
 });
 
-const CONFIG_KEYS = ['PicoSerialMap', 'PicoSecrets', 'StateFile', 'symlinkDir', 'FirmwareDir', 'DeployerLog',
+const CONFIG_KEYS = ['PicoSerialMap', 'PicoSecrets', 'StateFile', 'ControlSocket', 'symlinkDir', 'FirmwareDir', 'DeployerLog',
     'SyslogDir', 'CustomlogDir', 'TCP_PORT', 'BindAddress'];
 
 // ---------------------------------------------------------------------------
@@ -187,6 +187,12 @@ function readInstalledUnit(fsx, unitPath) {
     const user = /^User=(\S+)\s*$/m.exec(text);
     if (!execStart) return null;
     return { nodePath: execStart[1], configPath: execStart[2], root: path.dirname(execStart[2]), user: user ? user[1] : null };
+}
+
+// For `ctl`: the control socket of the install this command belongs to.
+function controlSocketPath(ctx) {
+    const conf = readConfig(ctx);
+    return conf && conf.ControlSocket ? conf.ControlSocket : null;
 }
 
 function makeContext(overrides = {}) {
@@ -537,9 +543,41 @@ function defaultRouteDev(ctx) {
     return m ? m[1] : null;
 }
 
+// Settings a newer version needs that an existing config.yaml lacks, as
+// lines to append: each missing key with its default and the comment above
+// it in config.example.yaml. config.yaml is never regenerated (it holds the
+// operator's edits), so without this an upgrade that adds a key leaves the
+// install broken until someone edits the file by hand.
+function missingConfigLines(existingText, exampleText) {
+    const have = parseFlatYaml(existingText);
+    const out = [];
+    let comments = [];
+    for (const raw of exampleText.split('\n')) {
+        const line = raw.trim();
+        if (line.startsWith('#')) { comments.push(raw); continue; }
+        if (!line) { comments = []; continue; }
+        const key = line.split(':', 1)[0].trim();
+        if (key && !(key in have)) out.push('', ...comments, raw);
+        comments = [];
+    }
+    return out;
+}
+
 function stepConfig(ctx) {
     const c = ctx.cfg;
-    if (ctx.fsx.existsSync(c.configPath)) return { result: 'ok', detail: 'config.yaml present (left alone)' };
+    if (ctx.fsx.existsSync(c.configPath)) {
+        const existing = ctx.fsx.readFileSync(c.configPath, 'utf8');
+        const have = parseFlatYaml(existing);
+        const add = missingConfigLines(existing, renderConfig(ctx, have.BindAddress || '0.0.0.0'));
+        if (!add.length) return { result: 'ok', detail: 'config.yaml present (left alone)' };
+        const keys = add.filter(l => l && !l.trim().startsWith('#')).map(l => l.split(':', 1)[0].trim());
+        const text = existing.replace(/\n*$/, '\n') +
+            '\n# --- added by `remote-serial-pico install` for this version; edit freely -----' +
+            add.join('\n') + '\n';
+        writeIfChanged(ctx.fsx, c.configPath, text, 0o644);
+        ctx.flags.configChanged = true;
+        return { result: 'changed', detail: `config.yaml kept; added new setting(s) with their defaults: ${keys.join(', ')}` };
+    }
     const iface = detectBindInterface(ctx.interfaces(), defaultRouteDev(ctx));
     writeIfChanged(ctx.fsx, c.configPath, renderConfig(ctx, iface || '0.0.0.0'), 0o644);
     ctx.flags.configChanged = true;
@@ -907,6 +945,16 @@ function doctorChecks(ctx) {
     add('service enabled at boot', enabled === 'enabled', enabled || 'not enabled', `sudo systemctl enable ${c.unitName}`);
     add('service running', active === 'active', active || 'inactive', `sudo systemctl start ${c.unitName}; sudo journalctl -u ${c.unitName} -n 30`);
 
+    if (conf && conf.ControlSocket) {
+        // The server creates this when it starts; `ctl` cannot work without it.
+        const st = stat(conf.ControlSocket);
+        const isSocket = !!st && st.isSocket();
+        const groupOnly = isSocket && (st.mode & 0o007) === 0;
+        add('control socket', isSocket && groupOnly,
+            !st ? `${conf.ControlSocket} missing` : (!isSocket ? `${conf.ControlSocket} is not a socket` : (groupOnly ? conf.ControlSocket : `${conf.ControlSocket} is open to everyone (${(st.mode & 0o777).toString(8)})`)),
+            `sudo systemctl restart ${c.unitName}`);
+    }
+
     const ls = listenState(ctx, conf);
     let listenDetail, listenHint;
     if (ls.ok) {
@@ -1029,6 +1077,9 @@ function usage() {
         '               overwritten. Needs sudo.',
         '  doctor       check every component and say how to fix what is wrong',
         '  status       is the service up, which Picos are connected and on what firmware',
+        '  ctl <name> <command>',
+        '               control one board: status, reboot, identify [seconds],',
+        '               uart set <baud> [bits parity stop] [--save], listen',
         '',
         'options:',
         `  --root <dir>           install root (default ${DEFAULT_ROOT}); everything lives under it.`,
@@ -1047,7 +1098,7 @@ module.exports = {
     resolveUser, parseArgs, readInstalledUnit, makeContext,
     fillTemplate, renderConfig, renderUnit, renderedRules, renderFirewall, renderFirewallUnit,
     treeFiles, treeHash, readStamp,
-    packageInstalled, stepAptPackages, stepServiceUser, stepDirectories, stepApp, stepVenv, stepConfig, stepState,
+    packageInstalled, stepAptPackages, stepServiceUser, stepDirectories, stepApp, stepVenv, stepConfig, missingConfigLines, stepState,
     stepUdevRules, stepFirewall, stepService, stepVerify, stepFirmware, listeners, listenState, picoSubnet,
-    INSTALL_STEPS, install, doctorChecks, doctor, status, usage
+    INSTALL_STEPS, install, doctorChecks, doctor, status, usage, controlSocketPath, readConfig
 };
