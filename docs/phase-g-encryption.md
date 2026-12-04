@@ -74,6 +74,48 @@ Opcodes `0x50`–`0x5F` are reserved for negotiating either option.
 
 The numbers and a recommendation go to #19 for a decision.
 
+## Measured (2026-12-04)
+
+Bench Pico W, MicroPython 1.29.0 (Mbed TLS 3.6.6), the board's own firmware
+modules loaded, office WiFi, a test TLS server on the bench Pi (Node.js,
+self-signed P-256 certificate). A script run with `mpremote run`; no file on
+the board was changed.
+
+| What | Result |
+| --- | --- |
+| Free heap, fresh interpreter | 183,568 bytes |
+| Free heap, firmware modules imported (`net_util`, `frame`, `auth`, `control`, `update`) | 164,192 bytes |
+| `cryptolib` AES-128 **CTR** | **not available** (`ValueError('mode')`): not compiled into this build |
+| `cryptolib` AES-128 CBC / ECB | available, about 1.5 ms per 1 KB |
+| TLS client (`ssl.SSLContext`, `CERT_REQUIRED`, `load_verify_locations(cadata=…)`) | available |
+| TLS handshake | **1.47 s**; TLS 1.2, `ECDHE-ECDSA-AES128-GCM-SHA256` |
+| Heap held by one open TLS session | **about 23 KB** (158,352 → 135,136 free) |
+| 20 × 1 KB written and echoed back over TLS | identical; 9.5 s, dominated by WiFi round trips (~0.3 s each, see #39), not by TLS |
+| Heap after closing the session | back to within 3 KB of before |
+| Certificate check with the board's clock at its default (2021) | **refused**: "The certificate validity starts in the future" |
+
+What it means:
+
+- **Option B as specified does not exist on this firmware**: CTR mode would
+  have to be built in Python from ECB (a Python XOR per byte per frame) or the
+  design changed to CBC with padding. Either way it is more of our own crypto.
+- **Option A fits, with less headroom.** One session needs about 23 KB. With
+  the full firmware running, `ctl status` reported 35–52 KB free in the #35 and
+  #36 bench tests, so TLS should fit; the next step is to measure exactly that
+  (the real `main.py` relaying over TLS), including the peak during the
+  handshake.
+- **The board has no clock**, so a certificate checked against dates is refused
+  after every start. Fix without a clock: issue the Pi's certificate with a
+  validity window that starts long before the board's default date (for
+  example 2000-01-01 to 2099-12-31), and pin that exact certificate on each
+  board (written into `config.json` over USB at provisioning, next to the
+  device key), so dates do not matter for security.
+- 1.5 s per handshake is paid on each (re)connect, not per frame.
+
+**Recommendation: option A (TLS)**, keeping the Phase D handshake and frame tags
+inside it (device identity and the one-board-one-key property stay exactly as
+they are). Decision for #19.
+
 ## Plan once decided
 
 - [ ] Specify the chosen option in `docs/protocol.md` (and the negotiation in
