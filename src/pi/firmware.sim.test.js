@@ -187,6 +187,33 @@ test('relays bytes both ways verbatim, including bytes that look like protocol',
     assert.ok(b.state.frames.every((f) => f.opcode !== F.OPCODE.ERROR), 'no ERROR frames were exchanged');
 });
 
+test('a single byte goes out and its answer comes back without waiting (issue #39)', { skip }, async (t) => {
+    const b = await bench(t, { sessionOptions: { firmwareHash: firmwareHash(PICO_SRC) } });
+    await waitFor(() => b.state.session && b.state.session.registered, 'registration');
+    // A device that answers each byte (ACK/NAK) the moment it reaches its UART.
+    b.child.stdout.on('data', (chunk) => {
+        for (const line of chunk.toString().split('\n')) {
+            const m = /^UART-TX ([0-9a-f]{2})$/.exec(line.trim());
+            if (m) b.uartRx(Buffer.from(m[1] === '06' ? '15' : '06', 'hex'));
+        }
+    });
+    const times = [];
+    for (let i = 0; i < 7; i++) {
+        const before = b.state.data.length;
+        const t0 = process.hrtime.bigint();
+        b.state.session.sendData(Buffer.from([0x06]));
+        await waitFor(() => b.state.data.length > before, 'the answer', 3000);
+        times.push(Number(process.hrtime.bigint() - t0) / 1e6);
+        assert.deepStrictEqual(b.state.data[b.state.data.length - 1], Buffer.from([0x15]), 'the answer arrives alone and unchanged');
+        await sleep(100);
+    }
+    times.sort((x, y) => x - y);
+    const median = times[Math.floor(times.length / 2)];
+    // The old firmware slept 200 ms (a blocking LED blink) after every byte it
+    // wrote to the UART before it looked at the UART again.
+    assert.ok(median < 120, `one byte there and back took ${times.map(Math.round).join(', ')} ms (median ${Math.round(median)})`);
+});
+
 test('a long command reaches the UART whole even when each write takes only part of it', { skip }, async (t) => {
     // rp2 UART.write() with timeout=0 takes what fits in the TX buffer and
     // returns the count; main.py used to ignore it and drop the rest

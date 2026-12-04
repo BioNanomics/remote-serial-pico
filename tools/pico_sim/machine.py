@@ -25,9 +25,24 @@ def _say(line):
     sys.stdout.flush()
 
 
+# A pipe that is readable while the UART holds data, so main.py can register
+# the UART with select.poll() as it does on the Pico.
+_rx_signal_r, _rx_signal_w = os.pipe()
+os.set_blocking(_rx_signal_r, False)
+
+
 def feed_uart(data):
     with _rx_lock:
         _rx.append(bytes(data))
+        os.write(_rx_signal_w, b'x')
+
+
+def _drain_rx_signal():
+    try:
+        while os.read(_rx_signal_r, 4096):
+            pass
+    except BlockingIOError:
+        pass
 
 
 def _stdin_reader():
@@ -80,7 +95,11 @@ class UART:
                 return None
             data = b''.join(_rx)
             _rx.clear()
+            _drain_rx_signal()
         return data
+
+    def fileno(self):
+        return _rx_signal_r
 
     def write(self, data):
         if isinstance(data, str):
