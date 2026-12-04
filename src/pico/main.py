@@ -243,8 +243,14 @@ class Board:
     def status(self):
         try: rssi = wlan.status('rssi')
         except Exception: rssi = None
-        try: free = gc.mem_free()
-        except Exception: free = None
+        try:
+            # Collect first: mem_free() alone also counts garbage not yet
+            # collected, so it swung by tens of KB between readings and
+            # under-reported the real headroom (Phase G bench test).
+            gc.collect()
+            free = gc.mem_free()
+        except Exception:
+            free = None
         return {
             'fw': FIRMWARE_VERSION,
             'hash': FIRMWARE_HASH,
