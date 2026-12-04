@@ -324,7 +324,7 @@ Start with `remote-serial-pico doctor`: it checks each of these and prints the f
 | Deployer runs but Pico never connects | Wrong SSID/password captured, the Pi's address changed since the board was provisioned, or client isolation on the WiFi. Plug the board into the Pi again to re-provision it |
 | Replugging a Pico does not redeploy it ("already has these files and settings; leaving it alone") | Expected: the deployer skips a board whose files and `config.json` have not changed, so watchdog resets and Pi reboots do not trigger a copy-and-reset loop. To force a deploy, `sudo rm /var/lib/remote-serial-pico/deployed/<serial>` and replug. Flashing MicroPython clears these records |
 | "Error during transfer … Pico scripts NOT deployed" once, then success | The board was already running with its watchdog armed, and the watchdog reset it during the copy. The board reboots, the retry lands in `main.py`'s 5 s boot grace, and it succeeds |
-| Pico LED blinks forever | Cannot join WiFi — plug it into the Pi again |
+| Pico LED blinks forever | Cannot join WiFi — plug it into the Pi again. If the WiFi password changed, the Pi lost the network too: see [When the WiFi password changes](docs/wifi-password-change.md) |
 | `cannot open .../ports/<name>` | The Pico is not currently connected, so there is no live pty behind that symlink |
 | `Cannot listen on ...: EADDRINUSE` in the log | Something else already bound the port; check with `ss -tlnp \| grep 50000` |
 
