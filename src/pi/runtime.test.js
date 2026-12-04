@@ -175,3 +175,58 @@ test('firmwareBundle carries every hashed file with its sha256, and never boot.p
     }
     assert.strictEqual(R.firmwareBundle(path.join(os.tmpdir(), 'no-such-firmware')), null);
 });
+
+test('UpdateGate: one board at a time, and the next only once the updated one is back on the new firmware', () => {
+    const log = [];
+    const g = new R.UpdateGate({ enabled: true, log: (level, msg) => log.push(`${level}: ${msg}`) });
+    const old = { hash: 'aaaa' }, NEW = 'bbbb';
+    assert.strictEqual(g.offer('A', old), true);
+    assert.strictEqual(g.offer('B', old), false, 'B waits while A is being updated');
+    g.finished('A', true, { from: 'aaaa', to: NEW });
+    assert.strictEqual(g.offer('B', old), false, 'review of #36: B still waits while A restarts on the new firmware');
+    assert.ok(log.some(l => /B needs one, but A has not come back from its update yet/.test(l)), log.join('\n'));
+    assert.strictEqual(g.back('A', { hash: NEW }, NEW), 'aaaa', 'A is back on the new firmware: the update completed');
+    assert.strictEqual(g.offer('B', old), true, 'now B may go');
+});
+
+test('UpdateGate: a board that comes back on its old firmware (rolled back) is logged and frees the slot', () => {
+    const log = [];
+    const g = new R.UpdateGate({ enabled: true, log: (level, msg) => log.push(`${level}: ${msg}`) });
+    g.offer('A', { hash: 'aaaa' });
+    g.finished('A', true, { from: 'aaaa', to: 'bbbb' });
+    assert.strictEqual(g.back('A', { hash: 'aaaa' }, 'bbbb'), null, 'not a completed update');
+    assert.ok(log.some(l => /^error: .*A came back on hash aaaa, not the new firmware \(bbbb\); boot.py most likely rolled it back/.test(l)), log.join('\n'));
+    assert.strictEqual(g.offer('B', { hash: 'aaaa' }), true, 'the slot is free again');
+});
+
+test('UpdateGate: a board that never comes back keeps the others waiting; a failed update frees the slot at once', () => {
+    const g = new R.UpdateGate({ enabled: true });
+    g.offer('A', { hash: 'aaaa' });
+    g.finished('A', true, { from: 'aaaa', to: 'bbbb' });
+    for (let i = 0; i < 3; i++) assert.strictEqual(g.offer('B', { hash: 'aaaa' }), false, 'A never returned: updates stay paused');
+    const h = new R.UpdateGate({ enabled: true });
+    h.offer('A', { hash: 'aaaa' });
+    h.finished('A', false, 'rejected');
+    assert.strictEqual(h.offer('B', { hash: 'aaaa' }), true, 'a rejected update does not hold the others up');
+});
+
+test('UpdateGate: at most maxAttempts offers per board; an operator allows one board once; cancel undoes an offer', () => {
+    const g = new R.UpdateGate({ enabled: true, maxAttempts: 2 });
+    for (let i = 0; i < 2; i++) { assert.strictEqual(g.offer('A', { hash: 'aaaa' }), true); g.finished('A', false, 'nope'); }
+    assert.strictEqual(g.offer('A', { hash: 'aaaa' }), false, 'no update loops');
+    g.back('A', { hash: 'bbbb' }, 'bbbb');
+    assert.strictEqual(g.offer('A', { hash: 'aaaa' }), true, 'a board seen on the current firmware starts counting again');
+
+    const off = new R.UpdateGate({ enabled: false });
+    assert.strictEqual(off.offer('A', { hash: 'aaaa' }), false, 'updates are off by default');
+    off.allow('A');
+    assert.strictEqual(off.offer('B', { hash: 'aaaa' }), false, 'only the board that was allowed');
+    assert.strictEqual(off.offer('A', { hash: 'aaaa' }), true);
+    off.finished('A', false, 'nope');
+    assert.strictEqual(off.offer('A', { hash: 'aaaa' }), false, 'allowed once, not forever');
+
+    const c = new R.UpdateGate({ enabled: true, maxAttempts: 1 });
+    assert.strictEqual(c.offer('A', { hash: 'aaaa' }), true);
+    c.cancel('A');
+    assert.strictEqual(c.offer('A', { hash: 'aaaa' }), true, 'a cancelled offer neither holds the slot nor uses up an attempt');
+});

@@ -5,7 +5,7 @@ const yaml = require('js-yaml');
 const path = require('path');
 const { PicoSession } = require('./session.js');
 const { ControlServer } = require('./control.js');
-const { configPathFrom, resolveBindAddress, StateFile, readState, sharePtyWithGroup, firmwareHash, firmwareBundle, SecretStore } = require('./runtime.js');
+const { configPathFrom, resolveBindAddress, StateFile, readState, sharePtyWithGroup, firmwareHash, firmwareBundle, SecretStore, UpdateGate } = require('./runtime.js');
 
 const { createLogger, format, transports } = require('winston');
 const { combine, timestamp, printf } = format;
@@ -95,38 +95,27 @@ logger.info(`Firmware this Pi deploys has hash ${canonicalFirmware}; a board rep
 // only one board at a time: the others are told to come back (they retry
 // after 30 s), so a bad image cannot take the building down at once.
 const firmwareUpdate = config.FirmwareUpdate === true;
-const MAX_UPDATE_ATTEMPTS = 2;        // per board, per server run: no update loops
-let updateInProgress = null;          // serial id of the board being updated now
-const updateAttempts = new Map();     // serial id -> times offered
-const updateOnce = new Set();         // serial ids an operator asked to update
-const justUpdated = new Map();        // serial id -> hash it had before
+// One board at a time, and the next only once the previous one is back from its
+// update; at most two offers per board per server run (see UpdateGate).
+const updates = new UpdateGate({ enabled: firmwareUpdate, maxAttempts: 2, log: (level, msg) => logger[level](msg) });
 logger.info(`Firmware updates over the air are ${firmwareUpdate ? 'ON for every board, one at a time' : 'off (ctl <name> update allows one board)'}`);
 
 function offerUpdate(serialId, info) {
-    if (!firmwareUpdate && !updateOnce.has(serialId)) return null;
-    if (updateInProgress) {
-        logger.info(`firmware update: ${serialId} needs one, but ${updateInProgress} is being updated; one board at a time`);
-        return null;
-    }
-    const attempts = updateAttempts.get(serialId) || 0;
-    if (attempts >= MAX_UPDATE_ATTEMPTS) {
-        logger.error(`firmware update: ${serialId} was sent the update ${attempts} times and still reports hash ${info.hash}; not trying again until the server restarts`);
-        return null;
-    }
+    updates.back(serialId, info, canonicalFirmware);   // a board back on old firmware frees the slot (and is logged)
+    if (!updates.offer(serialId, info)) return null;
     const bundle = firmwareBundle(picoSourceDir);
     if (!bundle) {
+        updates.cancel(serialId);
         logger.error(`firmware update: the firmware in ${picoSourceDir} is incomplete; nothing sent`);
         return null;
     }
-    updateAttempts.set(serialId, attempts + 1);
-    updateOnce.delete(serialId);
-    updateInProgress = serialId;
     return bundle;
 }
 
+// Review of #36: a failed update frees the slot at once; an installed one
+// holds it until the board is back (UpdateGate.back()).
 function updateFinished(serialId, ok, detail) {
-    if (updateInProgress === serialId) updateInProgress = null;
-    if (ok) justUpdated.set(serialId, detail.from);
+    updates.finished(serialId, ok, detail);
 }
 
 // `ctl <name> update`: let this one board be updated, and make it reconnect
@@ -140,8 +129,7 @@ function requestUpdate(name) {
     if (session && session.registered && session.info.hash === canonicalFirmware) {
         return { ok: false, error: `${name} already runs the firmware this Pi deploys (hash ${canonicalFirmware})` };
     }
-    updateOnce.add(serialId);
-    updateAttempts.delete(serialId);
+    updates.allow(serialId);
     if (session && session.registered) {
         session.close();
         return { ok: true, result: { update: 'starting', note: `${name} is reconnecting and will be updated before it is served again` } };
@@ -350,11 +338,8 @@ function onPicoSocket(socket) {
             picoName = handlePicoConnection(serialId, socket);
             picoDevices[picoName].session = session;
             picoDevices[picoName].firmware = info;   // { fw, hash } for status/logs
-            if (justUpdated.has(serialId)) {
-                logger.info(`firmware update complete: ${picoName} was hash ${justUpdated.get(serialId)}, now runs ${info.fw} (hash ${info.hash})`);
-                justUpdated.delete(serialId);
-            }
-            if (info.hash === canonicalFirmware) updateAttempts.delete(serialId);
+            const updatedFrom = updates.back(serialId, info, canonicalFirmware);
+            if (updatedFrom) logger.info(`firmware update complete: ${picoName} was hash ${updatedFrom}, now runs ${info.fw} (hash ${info.hash})`);
             state.connected(picoName, { serial: serialId, fw: info && info.fw, hash: info && info.hash, protocol: session.protocol, peer });
             return picoName;
         },

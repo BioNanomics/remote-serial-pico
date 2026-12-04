@@ -445,6 +445,30 @@ test('firmware that verifies but does not start is rolled back by boot.py, and t
     await waitFor(() => b.uartTx().length === 1, 'the restored firmware to relay');
 });
 
+test('firmware that runs but never registers is restarted after the trial window and rolled back', { skip }, async (t) => {
+    // Review of #36: boot.py only counts starts. An image that starts fine but is
+    // never accepted by the Pi must not stay on trial forever.
+    const old = firmwareCopy(t, (src) => src + '\n# the build the board runs\n');
+    const fresh = firmwareCopy(t, (src) => src + '\n# a build the Pi will not accept\n');
+    const good = firmwareHash(PICO_SRC);
+    let offers = 0;
+    const b = await bench(t, {
+        src: old, reboot: true, env: { PICO_SIM_TRIAL_REGISTER_S: '2' },
+        sessionOptions: { firmwareHash: good, firmwareMismatch: 'refuse' },
+        hooks: { offerUpdate: () => (offers++ === 0 ? firmwareBundle(fresh) : null) },
+    });
+    await waitFor(() => b.seen(/\[OTA\] Update verified/), 'the board to accept the (valid) image', 20000);
+    await waitFor(() => b.seen(/\[BOOT\] New firmware on trial, start 1 of 3/), 'the new firmware to start on trial');
+    await waitFor(() => b.seen(/\[OTA\] New firmware has not registered in 2(\.0)? s; restarting/), 'the trial window to run out');
+    await waitFor(() => b.seen(/\[BOOT\] New firmware on trial, start 3 of 3/), 'three starts without a registration', 30000);
+    await waitFor(() => b.seen(/\[BOOT\] Previous firmware restored/), 'boot.py to restore the old firmware', 30000);
+    assert.strictEqual(b.state.registrations.length, 0, 'the refused build was never served');
+    assert.ok(!b.state.stdout.some((l) => /^WDT-RESET/.test(l)), 'these were deliberate restarts, not watchdog resets');
+    await waitFor(() => !boardFiles(b).some((n) => n.endsWith('.bak') || n === 'update.json'), 'the rollback to clean up');
+    assert.strictEqual(fs.readFileSync(path.join(boardDir(b), 'main.py'), 'utf8'), fs.readFileSync(path.join(old, 'main.py'), 'utf8'),
+        'the board is back on the firmware it had before the update');
+});
+
 test('an update is never accepted from a server that does not hold the key', { skip }, async (t) => {
     const before = fs.readFileSync(MAIN_PY, 'utf8');
     const b = await bench(t, {

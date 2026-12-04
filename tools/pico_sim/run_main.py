@@ -94,6 +94,8 @@ def main():
               'BOOT_GRACE_S': 0}   # no deployer to wait for here
     if args.key:
         config['KEY'] = args.key
+    if os.environ.get('PICO_SIM_TRIAL_REGISTER_S'):   # short trial window for tests
+        config['TRIAL_REGISTER_S'] = float(os.environ['PICO_SIM_TRIAL_REGISTER_S'])
     with open(os.path.join(board, 'config.json'), 'w') as fh:
         json.dump(config, fh)
     with open(os.path.join(board, 'update.json'), 'w') as fh:

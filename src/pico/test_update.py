@@ -202,6 +202,26 @@ class TestReceiver(BoardDir):
         self.assertEqual(self.running(), NEW)
         self.assertFalse(U.confirm())
 
+    def test_new_firmware_is_on_trial_from_the_swap_until_it_is_confirmed(self):
+        self.assertFalse(U.on_trial(), 'a board that was never updated is not on trial')
+        r = U.Receiver()
+        self.send(r)
+        self.commit(r)
+        self.assertFalse(U.on_trial(), 'staged and verified, but nothing swapped yet')
+        r.apply()
+        self.assertTrue(U.on_trial())
+        U.confirm()
+        self.assertFalse(U.on_trial())
+
+    def test_no_trial_for_an_empty_or_unreadable_marker(self):
+        with open('update.json', 'w') as fh:
+            json.dump({'files': [], 'boots': 0}, fh)     # what a USB deploy leaves
+        self.assertFalse(U.on_trial())
+        for junk in ('', 'not json', '[1, 2]', '{"files": "main.py"}'):
+            with open('update.json', 'w') as fh:
+                fh.write(junk)
+            self.assertFalse(U.on_trial(), repr(junk))
+
     def test_the_empty_marker_a_usb_deploy_leaves_is_removed_quietly(self):
         with open('update.json', 'w') as fh:
             json.dump({'files': [], 'boots': 0}, fh)
