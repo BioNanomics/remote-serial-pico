@@ -206,6 +206,18 @@ def cleanup_staged():
     return removed
 
 
+def on_trial():
+    """True while freshly installed firmware has not yet registered with the
+    Pi: boot.py's marker still lists the files it swapped in."""
+    try:
+        with open(MARKER) as fh:
+            marker = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    files = marker.get('files') if isinstance(marker, dict) else None
+    return isinstance(files, list) and len(files) > 0
+
+
 def confirm():
     """The new firmware works: it has registered with the Pi. Drop the marker
     and the backups, which ends boot.py's watch. Returns True if there was an
