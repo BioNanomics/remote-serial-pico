@@ -232,6 +232,7 @@ class UpdateGate {
         this.attempts = new Map();       // serial id -> times offered this run
         this.once = new Set();           // serial ids an operator allowed (ctl update)
         this.installed = new Map();      // serial id -> hash it ran before an accepted update
+        this.offeredFrom = new Map();    // serial id -> hash it ran when it was sent the update
     }
 
     // `ctl <name> update`: let this board be updated once, whatever `enabled` says.
@@ -248,10 +249,16 @@ class UpdateGate {
         let completedFrom = null;
         if (this.installed.has(serialId)) {
             const from = this.installed.get(serialId);
-            this.installed.delete(serialId);
             if (info.hash === current) completedFrom = from;
             else this.log('error', `firmware update: ${serialId} came back on hash ${info.hash}, not the new firmware (${current}); boot.py most likely rolled it back`);
+        } else if (this.inProgress === serialId && this.offeredFrom.has(serialId) && info.hash === current) {
+            // Its "installed, restarting" reply never arrived (seen on the bench
+            // when the Pi's WiFi renewed its address mid-update), but it is back
+            // on the new firmware: the update completed.
+            completedFrom = this.offeredFrom.get(serialId);
         }
+        this.installed.delete(serialId);
+        this.offeredFrom.delete(serialId);
         if (this.inProgress === serialId) this.inProgress = null;
         if (info.hash === current) this.attempts.delete(serialId);
         return completedFrom;
@@ -273,6 +280,7 @@ class UpdateGate {
         this.attempts.set(serialId, attempts + 1);
         this.once.delete(serialId);
         this.inProgress = serialId;
+        this.offeredFrom.set(serialId, info.hash);
         return true;
     }
 
@@ -280,6 +288,7 @@ class UpdateGate {
     cancel(serialId) {
         if (this.inProgress !== serialId) return;
         this.inProgress = null;
+        this.offeredFrom.delete(serialId);
         this.attempts.set(serialId, Math.max(0, (this.attempts.get(serialId) || 1) - 1));
     }
 
@@ -288,6 +297,7 @@ class UpdateGate {
     finished(serialId, ok, detail) {
         if (!ok) {
             if (this.inProgress === serialId) this.inProgress = null;
+            this.offeredFrom.delete(serialId);
             return;
         }
         this.installed.set(serialId, detail.from);

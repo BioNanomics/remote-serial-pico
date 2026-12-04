@@ -230,3 +230,20 @@ test('UpdateGate: at most maxAttempts offers per board; an operator allows one b
     c.cancel('A');
     assert.strictEqual(c.offer('A', { hash: 'aaaa' }), true, 'a cancelled offer neither holds the slot nor uses up an attempt');
 });
+
+test('UpdateGate: a board whose "installed" reply was lost but which is back on the new firmware is reported as complete', () => {
+    const log = [];
+    const g = new R.UpdateGate({ enabled: true, log: (level, msg) => log.push(`${level}: ${msg}`) });
+    assert.strictEqual(g.offer('A', { hash: 'aaaa' }), true);
+    // no finished(): the reply never arrived
+    assert.strictEqual(g.back('A', { hash: 'bbbb' }, 'bbbb'), 'aaaa', 'it runs the new firmware, so the update completed');
+    assert.strictEqual(g.offer('B', { hash: 'aaaa' }), true, 'and the slot is free');
+    assert.ok(!log.some(l => /^error/.test(l)), log.join('\n'));
+
+    // Back on the old firmware with no reply: the transfer never finished. Not a rollback, no error, slot freed.
+    const h = new R.UpdateGate({ enabled: true, log: (level, msg) => log.push(`${level}: ${msg}`) });
+    h.offer('A', { hash: 'aaaa' });
+    assert.strictEqual(h.back('A', { hash: 'aaaa' }, 'bbbb'), null);
+    assert.ok(!log.some(l => /rolled it back/.test(l)), 'not reported as a rollback');
+    assert.strictEqual(h.offer('B', { hash: 'aaaa' }), true);
+});
