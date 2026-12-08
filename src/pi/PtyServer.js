@@ -5,7 +5,7 @@ const yaml = require('js-yaml');
 const path = require('path');
 const { PicoSession } = require('./session.js');
 const { ControlServer } = require('./control.js');
-const { configPathFrom, resolveBindAddress, StateFile, readState, sharePtyWithGroup, firmwareHash, SecretStore } = require('./runtime.js');
+const { configPathFrom, resolveBindAddress, StateFile, readState, sharePtyWithGroup, makePtyRaw, firmwareHash, SecretStore } = require('./runtime.js');
 
 const { createLogger, format, transports } = require('winston');
 const { combine, timestamp, printf } = format;
@@ -168,6 +168,11 @@ function setupPicoPty(picoName) {
     } catch (err) {
         logger.warn(`Could not open ${myPty.ptsName} to the service group (${err.message}); only the service user can use this port`);
     }
+    try {
+        makePtyRaw(myPty.ptsName);
+    } catch (err) {
+        logger.warn(`Could not put ${myPty.ptsName} in raw mode (${err.message}); a program that does not set raw mode itself may wait for a newline and echo bytes back to the device`);
+    }
     createSymlink(picoName, myPty.ptsName);
     
     if (!picoDevices[picoName]) {
@@ -270,6 +275,10 @@ if (config.ControlSocket) {
 const HANDSHAKE_TIMEOUT_MS = 10000;   // connect to registered, or the socket is closed
 
 function onPicoSocket(socket) {
+    // Send each frame at once: with Nagle's algorithm a small write waits until
+    // the previous one is acknowledged, and the Pico delays acknowledgements,
+    // which held single bytes back by up to several hundred ms (issue #39).
+    socket.setNoDelay(true);
     let picoName = null;
     let session = null;
     const peer = `${socket.remoteAddress}:${socket.remotePort}`;
