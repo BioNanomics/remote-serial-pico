@@ -316,6 +316,67 @@ class TestBootRollback(BoardDir):
             self.boot()                                           # must not raise
             self.assertEqual(self.running(), OLD, junk)
 
+    def update_to(self, files):
+        r = U.Receiver()
+        self.send(r, files=files)
+        self.commit(r, of=files)
+        r.apply()
+
+    def roll_back(self):
+        for _ in range(3):
+            self.boot()                                           # three starts that never register
+        self.boot()                                               # the fourth gives up
+
+    def test_an_update_installed_over_unproven_firmware_falls_back_to_the_last_that_registered(self):
+        # NEW is installed but never registers; before it does, the Pi offers V3.
+        v3 = {'firmware.json': NEW['firmware.json'], 'main.py': b'print("v3")\n', 'lib.py': b'x = 3\n'}
+        self.update_to(NEW)
+        self.boot()
+        self.update_to(v3)
+        self.assertEqual(self.running(), v3)
+        for name in OLD:
+            self.assertEqual(self.read(name + '.bak'), OLD[name], 'the backups still hold OLD, not the unproven NEW')
+        self.assertEqual(json.loads(self.read('update.json')), {'files': list(v3), 'boots': 0}, 'V3 gets a trial of its own')
+        self.roll_back()
+        self.assertEqual(self.running(), OLD)
+        self.assertFalse(any(n.endswith('.bak') for n in os.listdir()))
+
+    def test_a_file_the_unproven_firmware_changed_and_the_next_update_leaves_out_is_still_restored(self):
+        # V3 lists only main.py, so lib.py stays as NEW put it, with OLD in its backup.
+        v3 = {'firmware.json': b'{"files": ["main.py"]}', 'main.py': b'print("v3")\n'}
+        self.update_to(NEW)
+        self.update_to(v3)
+        self.assertEqual(self.read('lib.py'), NEW['lib.py'])
+        self.assertIn('lib.py', json.loads(self.read('update.json'))['files'], 'boot.py must still know about lib.py')
+        self.roll_back()
+        self.assertEqual(self.running(), OLD)
+
+    def test_confirming_an_update_over_unproven_firmware_drops_every_backup(self):
+        v3 = {'firmware.json': b'{"files": ["main.py"]}', 'main.py': b'print("v3")\n'}
+        self.update_to(NEW)
+        self.update_to(v3)
+        self.assertTrue(U.confirm())
+        self.assertFalse(any(n.endswith('.bak') for n in os.listdir()), 'lib.py.bak included')
+        self.assertFalse(os.path.exists('update.json'))
+
+    def test_a_file_new_in_the_unproven_firmware_gets_no_backup_from_it(self):
+        # NEW adds extra.py, which OLD never had; V3 changes it again.
+        v2 = dict(NEW, **{'firmware.json': b'{"files": ["main.py", "lib.py", "extra.py"]}', 'extra.py': b'y = 2\n'})
+        v3 = dict(v2, **{'extra.py': b'y = 3\n'})
+        self.update_to(v2)
+        self.update_to(v3)
+        self.assertFalse(os.path.exists('extra.py.bak'), 'the unproven extra.py is not a fallback')
+        self.roll_back()
+        self.assertEqual(self.running(), OLD)
+
+    def test_an_update_over_confirmed_firmware_backs_up_what_was_running(self):
+        v3 = {'firmware.json': NEW['firmware.json'], 'main.py': b'print("v3")\n', 'lib.py': b'x = 3\n'}
+        self.update_to(NEW)
+        U.confirm()                                               # NEW registered: it is the fallback now
+        self.update_to(v3)
+        self.roll_back()
+        self.assertEqual(self.running(), NEW)
+
     def test_boot_py_stands_alone(self):
         with open(os.path.join(SRC, 'boot.py')) as fh:
             source = fh.read()

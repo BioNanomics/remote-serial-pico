@@ -167,12 +167,26 @@ class Receiver:
 
     def apply(self):
         """Swap the verified files in. The marker is written first, so boot.py
-        can undo a swap that a power cut interrupted half way."""
-        _write_json(MARKER, {'files': list(self.staged), 'boots': 0})
+        can undo a swap that a power cut interrupted half way.
+
+        If the running firmware is itself still on trial (installed, never
+        registered), it is not worth keeping: a failed update must go back to
+        the last firmware that registered. For every file that trial swapped
+        in, its backup already holds that firmware (or there is none, because
+        the file is new since then), so the backup is left alone and the
+        unproven copy is simply replaced. The marker keeps listing the trial's
+        files too, so boot.py still restores them and confirm() still drops
+        their backups."""
+        trial = _trial_files()
+        files = list(self.staged) + [name for name in trial if name not in self.staged]
+        _write_json(MARKER, {'files': files, 'boots': 0})
         for name in self.staged:
-            _remove(name + BACKUP)
-            if _exists(name):
-                os.rename(name, name + BACKUP)
+            if name in trial:
+                _remove(name)              # unproven; its backup (if any) is the confirmed one
+            else:
+                _remove(name + BACKUP)
+                if _exists(name):
+                    os.rename(name, name + BACKUP)
             os.rename(name + STAGE, name)
         self.staged = []
 
@@ -206,16 +220,24 @@ def cleanup_staged():
     return removed
 
 
-def on_trial():
-    """True while freshly installed firmware has not yet registered with the
-    Pi: boot.py's marker still lists the files it swapped in."""
+def _trial_files():
+    """The files boot.py's marker lists: those swapped in by an update that
+    has not registered yet. Empty when nothing is on trial."""
     try:
         with open(MARKER) as fh:
             marker = json.load(fh)
     except (OSError, ValueError):
-        return False
+        return []
     files = marker.get('files') if isinstance(marker, dict) else None
-    return isinstance(files, list) and len(files) > 0
+    if not isinstance(files, list):
+        return []
+    return [name for name in files if isinstance(name, str)]
+
+
+def on_trial():
+    """True while freshly installed firmware has not yet registered with the
+    Pi: boot.py's marker still lists the files it swapped in."""
+    return len(_trial_files()) > 0
 
 
 def confirm():
