@@ -210,7 +210,7 @@ function sharePtyWithGroup(ptsName, fsx = fs, ids = { uid: process.getuid(), gid
 // A serial line is expected to pass bytes as they are, so every port starts in
 // raw mode. A program can still change it.
 const STTY = '/bin/stty';
-function makePtyRaw(ptsName, run = (cmd, args) => execFileSync(cmd, args, { stdio: 'ignore', timeout: 5000 })) {
+function makePtyRaw(ptsName, run = (cmd, args) => execFileSync(cmd, args, { stdio: ['ignore', 'ignore', 'pipe'], timeout: 5000 })) {
     run(STTY, ['-F', ptsName, 'raw', '-echo']);
 }
 

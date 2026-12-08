@@ -202,7 +202,11 @@ test('a single byte goes out and its answer comes back without waiting (issue #3
         const before = b.state.data.length;
         const t0 = process.hrtime.bigint();
         b.state.session.sendData(Buffer.from([0x06]));
-        await waitFor(() => b.state.data.length > before, 'the answer', 3000);
+        const deadline = Date.now() + 3000;
+        while (b.state.data.length <= before) {
+            if (Date.now() > deadline) throw new Error('timed out waiting for the answer');
+            await sleep(1);
+        }
         times.push(Number(process.hrtime.bigint() - t0) / 1e6);
         assert.deepStrictEqual(b.state.data[b.state.data.length - 1], Buffer.from([0x15]), 'the answer arrives alone and unchanged');
         await sleep(100);
