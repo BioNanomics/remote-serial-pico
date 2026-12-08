@@ -195,6 +195,8 @@ service after editing it: `sudo systemctl restart ptyserver.service`.
 | `BindAddress` | Where the server listens, and the address each Pico is told to connect to. An interface name (`wlan0`) is resolved each time the service starts; an IPv4 address pins it. `0.0.0.0` listens everywhere, which `doctor` reports as a problem |
 | `FirmwareUpdate` | `false` (default): no board is updated unless you run `ctl <name> update` for it. `true`: any board on other firmware is updated when it connects, one at a time |
 | `FirmwareMismatch` | What to do with a board whose firmware is not what this Pi would deploy: `refuse` (default) turns it away until it is plugged into the Pi again, `warn` serves it and logs. See [docs/protocol.md](./docs/protocol.md) |
+| `PicoSecurity` | What a board does when none of its WiFi networks works: `high` (default) keeps trying, `secure` offers a passcode-protected setup network, `open` an open one. `PicoSecurity.<serial>` overrides it for one board. See [docs/setup-portal.md](./docs/setup-portal.md) |
+| `PicoSetupPasscode` | Optional. The starting passcode of a `secure` board's setup network (8 to 63 characters, default `pico-setup`); the setup page makes the first person who uses it choose a new one |
 
 ### Install options
 
@@ -358,6 +360,7 @@ Start with `remote-serial-pico doctor`: it checks each of these and prints the f
 | Replugging a Pico does not redeploy it ("already has these files and settings; leaving it alone") | Expected: the deployer skips a board whose files and `config.json` have not changed, so watchdog resets and Pi reboots do not trigger a copy-and-reset loop. To force a deploy, `sudo rm /var/lib/remote-serial-pico/deployed/<serial>` and replug. Flashing MicroPython clears these records |
 | "Error during transfer … Pico scripts NOT deployed" once, then success | The board was already running with its watchdog armed, and the watchdog reset it during the copy. The board reboots, the retry lands in `main.py`'s 5 s boot grace, and it succeeds |
 | Pico LED blinks forever | Cannot join WiFi — plug it into the Pi again. If the WiFi password changed, the Pi lost the network too: see [When the WiFi password changes](docs/wifi-password-change.md) |
+| A `Pico-Setup-…` WiFi network appears | A `secure` or `open` board could not join any of its networks and is offering its setup page. See [Setup mode](docs/setup-portal.md) |
 | `cannot open .../ports/<name>` | The Pico is not currently connected, so there is no live pty behind that symlink |
 | `Cannot listen on ...: EADDRINUSE` in the log | Something else already bound the port; check with `ss -tlnp \| grep 50000` |
 

@@ -10,6 +10,7 @@ from machine import UART, Pin, WDT
 import auth
 import control
 import update
+import wifi_store
 from net_util import (safe_decode, send_all, firmware_hash, Backoff,
                       HeartbeatMonitor, PicoLink, RegistrationRefused)
 
@@ -28,8 +29,8 @@ def read_config():
         return json.load(f)
 
 config = read_config()
-WIFI_SSID     = config['WIFI_SSID']
-WIFI_PASSWORD = config['WIFI_PASSWORD']
+# WIFI_SSID / WIFI_PASSWORD (the Pi's WiFi, as the deployer wrote it) are read
+# by wifi_store together with the networks added on the setup page.
 IP_ADDRESS    = config['IP_ADDRESS']
 TCP_PORT      = config['PORT']
 PICO_ID       = config['PICO_ID']
@@ -148,56 +149,149 @@ def blink_led():
 WIFI_JOIN_TIMEOUT = 20    # seconds to wait for one join attempt to complete
 WIFI_RESET_AFTER = 5      # failed joins in a row before a hardware reset
 
+# Setup mode (issue #41). What a board does when none of its networks works
+# depends on its security level, which the Pi's config.yaml sets when the board
+# is provisioned over USB: 'high' (the default) keeps trying, exactly as before;
+# 'secure' and 'open' start a setup network after WIFI_ROUNDS_BEFORE_SETUP
+# rounds through every saved network. If nobody uses the setup page within
+# SETUP_TIMEOUT_S, the board restarts and tries its networks again, so a board
+# that started before the office WiFi came back (a power cut) recovers by
+# itself. Losing the Pi never starts setup mode: only WiFi failures count.
+SECURITY = wifi_store.level(config)
+WIFI_ROUNDS_BEFORE_SETUP = config.get('WIFI_ROUNDS_BEFORE_SETUP', 3)
+SETUP_TIMEOUT_S = config.get('SETUP_TIMEOUT_S', 600)
+wifi = wifi_store.Store()
+
 wlan = network.WLAN(network.STA_IF)
 wifi_backoff = Backoff(base=1, cap=30)
 
-def connect_wifi():
-    """Join WiFi, however long it takes. Returns only once connected."""
-    failures = 0
-    while True:
+
+class RadioError(Exception):
+    """The radio itself refused (as opposed to a network that did not answer)."""
+
+
+def join_wifi(ssid, password):
+    """One join attempt. Returns once connected, raises otherwise."""
+    try:
+        wlan.active(True)
+        wlan.connect(ssid, password)
+    except OSError as e:
+        raise RadioError(e)
+    deadline = time.time() + WIFI_JOIN_TIMEOUT
+    while not wlan.isconnected():
+        status = wlan.status()
+        if status < 0:
+            # STAT_CONNECT_FAIL / STAT_NO_AP_FOUND / STAT_WRONG_PASSWORD
+            raise OSError(f"join failed, status {status}")
+        if time.time() > deadline:
+            raise OSError("join timed out")
         wdt.feed()
-        try:
-            wlan.active(True)
-            print(f"[WiFi] Connecting to SSID: {WIFI_SSID}")
-            wlan.connect(WIFI_SSID, WIFI_PASSWORD)
-            deadline = time.time() + WIFI_JOIN_TIMEOUT
-            while not wlan.isconnected():
-                status = wlan.status()
-                if status < 0:
-                    # STAT_CONNECT_FAIL / STAT_NO_AP_FOUND / STAT_WRONG_PASSWORD
-                    raise OSError(f"join failed, status {status}")
-                if time.time() > deadline:
-                    raise OSError("join timed out")
-                wdt.feed()
-                blink_led()
-            print(f"[WiFi] Connected! IP: {wlan.ifconfig()[0]}")
-            # Power saving off. With the default (PM_PERFORMANCE) the radio
-            # dozes between beacons and, on the office WiFi and on a phone
-            # hotspot, frames addressed to the Pico were lost: its SYN reached
-            # the Pi, the Pi's SYN-ACK never reached it (bench test 2026-12-01,
-            # docs/bench-test-2026-11.md). It only takes effect after the join.
+        blink_led()
+
+
+def wifi_joined():
+    print(f"[WiFi] Connected! IP: {wlan.ifconfig()[0]}")
+    # Power saving off. With the default (PM_PERFORMANCE) the radio
+    # dozes between beacons and, on the office WiFi and on a phone
+    # hotspot, frames addressed to the Pico were lost: its SYN reached
+    # the Pi, the Pi's SYN-ACK never reached it (bench test 2026-12-01,
+    # docs/bench-test-2026-11.md). It only takes effect after the join.
+    try:
+        wlan.config(pm=getattr(network.WLAN, "PM_NONE", 0xa11140))
+        print(f"[WiFi] Power saving off (pm={hex(wlan.config('pm'))})")
+    except Exception as e:
+        print(f"[WiFi] Could not turn power saving off: {e}")
+    led.off()
+    wifi_backoff.reset()
+
+
+def setup_mode():
+    """Run the setup network until someone gives the board a network that
+    works. Returns joined; restarts the board if nobody uses it in time."""
+    import portal   # only now: a board that never needs setup mode never spends RAM on it
+    ssid = portal.ssid_for(PICO_ID)
+    passcode = wifi.passcode(config) if SECURITY == 'secure' else None
+    print(f"[SETUP] Starting setup network {ssid} ({SECURITY}); page at http://{portal.AP_IP}/")
+    try: wlan.active(False)
+    except Exception: pass
+    page = portal.Portal(wifi, config, SECURITY,
+                         {'id': PICO_ID, 'firmware': FIRMWARE_VERSION, 'pi': f"{IP_ADDRESS}:{TCP_PORT}"},
+                         portal.StationJoin(wlan, WIFI_JOIN_TIMEOUT),
+                         done_grace_s=config.get('SETUP_DONE_GRACE_S', portal.DONE_GRACE_S))
+    def feed():
+        wdt.feed()
+        check_trial()
+    try:
+        result = portal.run(page, network.WLAN(network.AP_IF), ssid, passcode, feed,
+                            http_port=config.get('SETUP_HTTP_PORT', 80),
+                            dns_port=config.get('SETUP_DNS_PORT', 53),
+                            timeout_s=SETUP_TIMEOUT_S)
+    except Exception as e:
+        print(f"[SETUP] The setup network failed: {e}; restarting")
+        time.sleep(0.5)
+        machine.reset()
+    if result == 'connected' and wlan.isconnected():
+        wifi_joined()
+        return
+    print(f"[SETUP] Nobody used the setup page for {SETUP_TIMEOUT_S} s; restarting to try the saved networks again")
+    time.sleep(0.5)   # let the message leave the UART
+    machine.reset()
+
+
+def connect_wifi():
+    """Join WiFi. Returns only once connected."""
+    if wifi_store.take_setup_request():
+        if SECURITY == 'high':
+            print("[SETUP] Setup mode was requested, but this board's security level is high: no setup network")
+        else:
+            print("[SETUP] Setup mode was requested over USB")
+            return setup_mode()
+    failures = 0          # joins that failed
+    radio_errors = 0      # times the radio itself refused
+    rounds = 0            # passes through every saved network that all failed
+    while True:
+        candidates = wifi.candidates(config)
+        if not candidates:
+            print("[WiFi] No WiFi network is configured")
+        for ssid, password in candidates:
+            wdt.feed()
             try:
-                wlan.config(pm=getattr(network.WLAN, "PM_NONE", 0xa11140))
-                print(f"[WiFi] Power saving off (pm={hex(wlan.config('pm'))})")
+                print(f"[WiFi] Connecting to SSID: {ssid}")
+                join_wifi(ssid, password)
+                try:
+                    wifi.mark_last(ssid)
+                except OSError as e:
+                    print(f"[WiFi] Could not record {ssid!r} as the last network: {e}")
+                wifi_joined()
+                return
+            except RadioError as e:
+                radio_errors += 1
+                failures += 1
+                print(f"[WiFi] Join attempt {failures} failed: radio error {e}")
+                if radio_errors >= WIFI_RESET_AFTER:
+                    print("[WiFi] Radio will not join; hardware reset")
+                    time.sleep(0.5)   # let the message leave the UART
+                    machine.reset()
             except Exception as e:
-                print(f"[WiFi] Could not turn power saving off: {e}")
-            led.off()
-            wifi_backoff.reset()
-            return
-        except Exception as e:
-            failures += 1
-            print(f"[WiFi] Join attempt {failures} failed: {e}")
-            if failures >= WIFI_RESET_AFTER:
-                print("[WiFi] Radio will not join; hardware reset")
-                time.sleep(0.5)   # let the message leave the UART
-                machine.reset()
+                failures += 1
+                print(f"[WiFi] Join attempt {failures} failed: {e}")
             # Power the radio down between attempts: cheapest thing that
             # might clear a wedged chip short of a full reset.
             try: wlan.active(False)
             except Exception: pass
-            delay = wifi_backoff.next()
-            print(f"[WiFi] Retrying in {delay} second(s)...")
-            sleep_fed(delay)
+        rounds += 1
+        if SECURITY == 'high':
+            # Unchanged from before setup mode existed: a wedged radio that
+            # only ever times out is cleared by a hardware reset.
+            if failures >= WIFI_RESET_AFTER:
+                print("[WiFi] Radio will not join; hardware reset")
+                time.sleep(0.5)
+                machine.reset()
+        elif rounds >= WIFI_ROUNDS_BEFORE_SETUP or not candidates:
+            return setup_mode()
+        delay = wifi_backoff.next()
+        print(f"[WiFi] Retrying in {delay} second(s)...")
+        sleep_fed(delay)
 
 connect_wifi()
 

@@ -28,7 +28,7 @@ MANIFEST = 'firmware.json'
 MAX_FILE = 128 * 1024       # no firmware file is anywhere near this
 MAX_FILES = 16
 _NAME_CHARS = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.'
-_NEVER = ('boot.py', 'config.json', MARKER)   # the recovery path, the secrets, our own state
+_NEVER = ('boot.py', 'config.json', MARKER, 'wifi.json', 'setup.req')   # the recovery path, the secrets, our own state, saved WiFi
 
 
 class UpdateError(Exception):

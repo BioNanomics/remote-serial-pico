@@ -127,7 +127,7 @@ class TestReceiver(BoardDir):
         r.abort()
 
     def test_only_firmware_files_may_be_written_never_boot_py_config_or_a_path(self):
-        for name in ('boot.py', 'config.json', 'update.json', '../main.py', '/main.py', 'lib/x.py', 'x.txt', '.x.py',
+        for name in ('boot.py', 'config.json', 'update.json', 'wifi.json', 'setup.req', '../main.py', '/main.py', 'lib/x.py', 'x.txt', '.x.py',
                      'main.py.new', 'main.py.bak', '', 'a' * 40 + '.py', 5, None, 'ma in.py'):
             r = U.Receiver()
             with self.assertRaises(U.UpdateError, msg=repr(name)):
