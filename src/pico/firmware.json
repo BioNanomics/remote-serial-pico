@@ -1,4 +1,4 @@
 {
-    "files": ["main.py", "net_util.py", "frame.py", "auth.py", "control.py", "update.py"],
+    "files": ["main.py", "net_util.py", "frame.py", "auth.py", "control.py", "update.py", "wifi_store.py", "portal.py"],
     "usb_only": ["boot.py"]
 }
