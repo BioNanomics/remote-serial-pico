@@ -39,6 +39,10 @@ MAX_FIELDS = 8
 CLIENT_DEADLINE_S = 4           # a slow or silent client is dropped after this
 DONE_GRACE_S = 8                # keep the setup network up so the page can show success
 
+# The passcode fields: visible text that no phone fills in (see passcode_page).
+_PLAIN = (' type="text" minlength="8" maxlength="63" autocomplete="off" autocapitalize="none"'
+          ' autocorrect="off" spellcheck="false"')
+
 # MicroPython's WLAN status codes for a failed join (network.STAT_*).
 _JOIN_ERRORS = {-1: 'could not connect', -2: 'network not found', -3: 'wrong password'}
 
@@ -227,14 +231,22 @@ class StationJoin:
             return True
         status = self.wlan.status()
         if status < 0:
+            self._stop()
             return _JOIN_ERRORS.get(status, 'join failed (status %d)' % status)
         if self.now() > self.deadline:
-            try:
-                self.wlan.disconnect()
-            except Exception:
-                pass
+            self._stop()
             return 'no answer from the network'
         return None
+
+    def _stop(self):
+        # A failed join does not end the attempt: the WiFi chip keeps retrying
+        # the network in the background, and while it does, the setup network
+        # it shares the radio with lets phones in only now and then (they
+        # report "incorrect password"). Found on the bench, 2026-12-09.
+        try:
+            self.wlan.disconnect()
+        except Exception:
+            pass
 
     def address(self):
         try:
@@ -278,6 +290,7 @@ class Portal:
         self.done_grace_s = done_grace_s
         self.join = None              # {'ssid', 'password', 'result', 'address', 'done_at'}
         self.last_error = None
+        self.notice = None       # the passcode just chosen, shown once so it can be written down
 
     # --- requests
 
@@ -324,6 +337,7 @@ class Portal:
         except ValueError as e:
             return response('200 OK', self.passcode_page('The passcode must be 8 to 63 characters.'))
         self.log('[SETUP] Setup passcode changed; it applies from the next time the setup network starts')
+        self.notice = new
         return redirect('/')
 
     def post_connect(self, form):
@@ -392,6 +406,10 @@ class Portal:
             return self.passcode_page()
         names = self.store.names()
         body = '<h1>WiFi setup</h1><p class="muted">%s cannot reach any of its WiFi networks. Give it one.</p>' % escape(ssid_for(self.info.get('id', '')))
+        if self.notice:
+            body += ('<p class="ok">Setup passcode saved: <b>' + escape(self.notice) + '</b><br>Write it down. '
+                     'This setup network asks for it from the next time it starts.</p>')
+            self.notice = None
         if error:
             body += '<p class="bad">' + escape(error) + '</p>'
         elif self.join and isinstance(self.join['result'], str):
@@ -420,15 +438,20 @@ class Portal:
                 + ''.join('<tr><td>' + escape(k) + '</td><td>' + escape(v) + '</td></tr>' for k, v in rows)
                 + '</table>')
 
+    # Plain visible text, never type="password": a phone offers to fill a new
+    # password field with a random "strong password" of its own (an iPhone did,
+    # on the bench, 2026-12-09), and the board then keeps a passcode nobody
+    # knows. Whoever types it has to write it down anyway.
     def passcode_page(self, error=None):
         body = ('<h1>Choose a setup passcode</h1><p>This board is still using the default setup passcode. '
                 'Choose a new one (8 to 63 characters) before changing its WiFi. It protects this setup network '
-                'from the next time it starts.</p>')
+                'from the next time it starts. <b>Write it down</b>: it is shown as you type, and the only way back '
+                'from a forgotten one is the USB cable.</p>')
         if error:
             body += '<p class="bad">' + escape(error) + '</p>'
         body += ('<form method="post" action="/passcode">'
-                 '<label for="p1">New passcode</label><input id="p1" name="passcode" type="password" minlength="8" maxlength="63" autocomplete="new-password">'
-                 '<label for="p2">Again</label><input id="p2" name="again" type="password" minlength="8" maxlength="63" autocomplete="new-password">'
+                 '<label for="p1">New passcode</label><input id="p1" name="passcode"' + _PLAIN + '>'
+                 '<label for="p2">Again</label><input id="p2" name="again"' + _PLAIN + '>'
                  '<button type="submit">Save passcode</button></form>')
         return _page('Setup passcode', body)
 

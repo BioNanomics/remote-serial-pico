@@ -309,11 +309,80 @@ class TestSecure(PortalCase):
         self.post('/connect', {'ssid': 'Office', 'password': 'office-pass'})
         self.assertEqual(self.joiner.pending, ('Office', 'office-pass'))
 
+    def test_the_passcode_is_typed_in_plain_text_no_phone_will_fill_in(self):
+        # An iPhone filled a type="password" autocomplete="new-password" field with a
+        # random "strong password", and the board kept a passcode nobody knew.
+        page = body_of(self.get('/'))
+        self.assertNotIn('type="password"', page)
+        self.assertNotIn('new-password', page)
+        self.assertEqual(page.count('type="text"'), 2)
+        self.assertEqual(page.count('autocomplete="off"'), 2)
+        self.assertEqual(page.count('autocapitalize="none"'), 2)
+        self.assertIn('Write it down', page)
+
+    def test_the_chosen_passcode_is_shown_back_once_so_it_can_be_written_down(self):
+        self.post('/passcode', {'passcode': 'our <own> code', 'again': 'our <own> code'})
+        page = body_of(self.get('/'))
+        self.assertIn('Setup passcode saved: <b>our &lt;own&gt; code</b>', page)
+        self.assertNotIn('our &lt;own&gt; code', body_of(self.get('/')), 'only once')
+
     def test_an_open_board_has_no_passcode_page(self):
         self.portal.level = 'open'
         self.assertNotIn('Choose a setup passcode', body_of(self.get('/')))
         self.post('/passcode', {'passcode': 'our own code', 'again': 'our own code'})
         self.assertTrue(self.store.passcode_is_default())
+
+
+class FakeWlan:
+    def __init__(self, status):
+        self._status = status
+        self.disconnects = 0
+
+    def disconnect(self):
+        self.disconnects += 1
+
+    def active(self, on=None):
+        return True
+
+    def connect(self, ssid, password):
+        pass
+
+    def isconnected(self):
+        return self._status == 3
+
+    def status(self):
+        return self._status
+
+
+class TestStationJoin(unittest.TestCase):
+    def join(self, status, clock=lambda: 0):
+        wlan = FakeWlan(status)
+        j = P.StationJoin(wlan, timeout_s=20, now=clock)
+        j.start('mieweb-corp', 'whatever1')
+        wlan.disconnects = 0          # start() clears any earlier attempt
+        return wlan, j
+
+    def test_a_failed_join_stops_the_radio_retrying(self):
+        # On the bench the chip kept retrying a wrong password in the background,
+        # and phones could no longer join the setup network reliably.
+        for status, reason in ((-3, 'wrong password'), (-2, 'network not found'), (-1, 'could not connect'), (-7, 'join failed (status -7)')):
+            wlan, j = self.join(status)
+            self.assertEqual(j.poll(), reason)
+            self.assertEqual(wlan.disconnects, 1, reason)
+
+    def test_a_join_with_no_answer_also_stops(self):
+        t = [0]
+        wlan, j = self.join(1, clock=lambda: t[0])
+        self.assertIsNone(j.poll())
+        t[0] = 21
+        self.assertEqual(j.poll(), 'no answer from the network')
+        self.assertEqual(wlan.disconnects, 1)
+
+    def test_a_join_in_progress_or_done_is_left_alone(self):
+        for status, result in ((1, None), (3, True)):
+            wlan, j = self.join(status)
+            self.assertEqual(j.poll(), result)
+            self.assertEqual(wlan.disconnects, 0)
 
 
 class TestNames(unittest.TestCase):
