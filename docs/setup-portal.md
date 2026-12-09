@@ -55,8 +55,10 @@ failing to join WiFi does.
    yours does not, open **http://192.168.4.1/** in a browser. Use `http://`,
    not `https://`.
 3. On a `secure` board still using the starting passcode, the page first asks
-   you to choose a new one (8 to 63 characters). The board keeps it, and it
-   protects the setup network from the next time it starts. **Write it down**:
+   you to choose a new one (8 to 63 characters). It is shown as you type (so a
+   phone cannot swap in a "strong password" of its own) and once more after
+   saving. The board keeps it, and it protects the setup network from the next
+   time it starts. **Write it down**:
    the only way back from a forgotten passcode is plugging the board into the
    Pi and clearing its settings (below).
 4. Enter the network name and password, or pick a saved network (leave the
