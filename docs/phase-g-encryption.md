@@ -1,7 +1,9 @@
 # Phase G: encrypting the link between the Pi and the Picos
 
-Part of issue #19. Status: **design, to be decided** (no protocol or firmware
-change yet).
+Part of issue #19. Status: **decided: TLS (option A), implemented** on this
+branch. The specification is the "Transport: TLS" section of
+[protocol.md](./protocol.md); this file keeps the reasoning and the
+measurements behind it.
 
 ## Why
 
@@ -137,16 +139,38 @@ with 45 KB free** and **fail with 35 KB free** (`OSError(12)`, out of memory).
 inside it (device identity and the one-board-one-key property stay exactly as
 they are). Decision for #19.
 
-## Plan once decided
+## What was built
 
-- [ ] Specify the chosen option in `docs/protocol.md` (and the negotiation in
-      `0x50`–`0x5F`), so a board that cannot encrypt is refused, not served in
-      clear text.
-- [ ] Pi side (`session.js`/`auth.js`) and Pico side (`net_util.py`/`auth.py`),
-      with the cross-language checks in `interop.test.js` (CPython and
-      MicroPython) extended to the new keys and ciphertexts.
-- [ ] Firmware simulator tests: encrypted relay both ways, a tampered
-      ciphertext rejected, a board without encryption refused.
-- [ ] Bench test on hardware, including a packet capture showing no serial
-      command in clear text, and the over-the-air update still working
-      (update frames are encrypted too).
+- [x] **Pi certificate.** `install` creates a P-256 key and a self-signed
+      certificate once (`runtime.js` `makeTlsCertificate`, no `openssl`
+      needed), valid 2000-2099 for a board without a clock, named
+      `remote-serial-pico`. The key is `0600` and the service user's; the pair
+      is never replaced (every board pins it); `doctor` checks it.
+- [x] **Pinning.** The deployer writes the certificate into each board's
+      `config.json` (`TLS_CERT`, base64 DER), over USB, next to the device key.
+      No certificate on the Pi: nothing is deployed.
+- [x] **Server.** `PtyServer` listens with `tls.createServer` (TLS 1.2+, the
+      10 s login timer covers the TLS handshake too) and logs a clear-text
+      connection as `refusing <peer>: no TLS`.
+- [x] **Board.** `main.py` wraps the socket after `connect()`
+      (`CERT_REQUIRED`, its pinned certificate as the only CA), collects
+      garbage first, and reads the bytes TLS has already decrypted before
+      waiting on `poll()` again. Without `TLS_CERT` it does not connect.
+- [x] **Phase D unchanged inside it**: the REGISTER handshake, frame tags and
+      firmware update run as before, so no new opcode was needed (`0x50`-`0x5F`
+      stay free) and `VER` stays 1.
+- [x] **Simulator tests** (`firmware.sim.test.js`, the real `main.py`): every
+      existing test now over TLS; a capture of a session carrying a marker
+      both ways contains neither the marker nor the board id; a server with
+      another certificate gets nothing; a clear-text server gets nothing; a
+      board without the certificate never connects.
+- [x] **Install test** (`test/install/run.sh`): the fake board and the
+      simulated boards connect over TLS; a clear-text board, even one with the
+      right key, is refused and the refusal is logged; key and certificate
+      modes; the certificate survives a reboot unchanged.
+- [ ] Bench test on hardware: install on the bench Pi, plug a board in, packet
+      capture with a marker, firmware update over TLS, an old clear-text board
+      refused.
+
+**Changeover.** Like Phase D, installing this stops serving boards that run
+older firmware: each comes back after one plug-in to the Pi's USB port.

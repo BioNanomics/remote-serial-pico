@@ -7,7 +7,8 @@ this file is a physical visit to every Pico in the building, so the frame
 layout below is frozen. Only payload contents of not-yet-implemented opcodes
 may still be filled in.
 
-Every byte between a Pico and `PtyServer` travels inside a frame. There is no
+Every byte between a Pico and `PtyServer` travels inside a TLS connection
+(see "Transport"), and inside that, inside a frame. There is no
 unframed mode: the first byte a Pico ever sends is `0x7E`. There is no
 unauthenticated mode either: a board gets nothing until it has proved it holds
 its device key, and from then on every frame carries an authentication tag
@@ -22,6 +23,37 @@ Nothing here has run on a physical board yet; until it has, treat "frozen" as
 This replaces the v0 protocol (bare `pico_<id>` / `PING` / raw device bytes),
 which had no delimiters and therefore could not tell device data apart from
 protocol traffic. See "Why framing" at the end.
+
+## Transport: TLS
+
+The link is TLS 1.2 or newer (Phase G of #19; design and bench measurements in
+[phase-g-encryption.md](./phase-g-encryption.md)). Everything below, frames,
+handshake and tags, runs unchanged inside it: TLS makes the traffic secret,
+the Phase D keys still say which board is which.
+
+- **The Pi's certificate.** `install` creates one P-256 key pair and a
+  self-signed certificate (`TlsCert`, `TlsKey` in `config.yaml`) once. It is
+  valid from 2000-01-01 to 2099-12-31 because a Pico has no clock and believes
+  it is 2021 or 2000 after a power cut. Its subject alternative name is
+  `DNS:remote-serial-pico`, the same on every Pi.
+- **Pinning.** `PicoScriptDeployer.py` writes that certificate (base64 DER)
+  into the board's `config.json` as `TLS_CERT` over USB, the same trusted path
+  as the device key. The board loads it as its only trusted CA
+  (`CERT_REQUIRED`, `server_hostname='remote-serial-pico'`), so it talks only
+  to the Pi it was plugged into. Another Pi's certificate, a certificate
+  issued by a public CA, or no TLS at all fails the handshake before the board
+  sends a byte of `REGISTER`.
+- **No fallback.** A board without `TLS_CERT` does not connect; it says so and
+  waits for USB. The server accepts only TLS: a clear-text connection, which
+  is what every board on firmware from before Phase G makes, is refused during
+  the TLS handshake (`refusing <peer>: no TLS`) and gets no frame. The TLS
+  handshake must complete within the same 10 s as the login.
+- **The board does not present a certificate.** Its identity is still its
+  device key, proved in the handshake below.
+
+Cost on a Pico W (MicroPython 1.29, mbedTLS): about 1.8 s per connection and
+about 23 KB of heap while connected; the handshake needs about 45 KB free at
+its peak. The firmware collects garbage before connecting.
 
 ## Frame layout
 
@@ -469,7 +501,8 @@ TCP connect
 
 ## No legacy mode
 
-The v0 protocol (bare `pico_<id>`) is not accepted. A connection that does
+The v0 protocol (bare `pico_<id>`) is not accepted, and neither is v1 in
+clear text (see "Transport"). A connection that does
 not open with a v1 `REGISTER` and complete the handshake gets no pty, no entry
 in `PicoSerialMap` and no reply, and is closed after 10 s. An earlier revision
 of the server carried a `LegacySession` and an `AcceptLegacyPicos` switch to
@@ -517,6 +550,8 @@ frame.
 | Server | `src/pi/PtyServer.js` | `src/pi/session.test.js` (the protocol logic lives in `session.js`) |
 | Firmware protocol logic | `src/pico/net_util.py` (`PicoLink`) | `src/pico/test_net_util.py` |
 | Firmware | `src/pico/main.py` | `src/pi/firmware.sim.test.js` runs the real `main.py` on a desktop, via `tools/pico_sim/`, against a `PicoSession` |
+| TLS (Pi) | `src/pi/runtime.js` (`makeTlsCertificate`), `src/pi/installer.js` (`stepTls`, doctor), `src/pi/PtyServer.js` (listener) | `src/pi/installer.test.js`; `src/pi/firmware.sim.test.js` (no marker in a capture, wrong certificate, clear-text server, no certificate); `test/install/run.sh` (a clear-text board refused) |
+| TLS (board) | `src/pico/main.py` (`tls_wrap`), `src/pi/PicoScriptDeployer.py` (`TLS_CERT`) | `src/pi/test_PicoScriptDeployer.py`, `src/pi/firmware.sim.test.js` |
 
 The desktop simulation swaps in stand-ins for MicroPython's `machine` and
 `network` modules only; sockets, `select.poll`, framing, authentication,
