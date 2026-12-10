@@ -9,13 +9,14 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const net = require('net');
+const tls = require('tls');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 const F = require('./frame.js');
 const { PicoSession } = require('./session.js');
-const { firmwareHash, firmwareBundle } = require('./runtime.js');
+const { firmwareHash, firmwareBundle, makeTlsCertificate } = require('./runtime.js');
 const os = require('os');
 
 const PYTHON = process.env.PYTHON || 'python3';
@@ -28,6 +29,14 @@ const MAIN_PY = path.join(ROOT, 'src', 'pico', 'main.py');
 const PICO_SRC = path.join(ROOT, 'src', 'pico');
 const ID = 'e6614103e71d2c2f';
 const KEY = crypto.randomBytes(32);     // the device key this board was "provisioned" with
+
+// The Pi's TLS certificate, as `install` makes it, and the file the board is
+// provisioned with (the deployer writes it into config.json).
+const PI_TLS = makeTlsCertificate();
+const TLS_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'rsp-sim-tls-'));
+const PI_CERT_FILE = path.join(TLS_DIR, 'pi-cert.pem');
+fs.writeFileSync(PI_CERT_FILE, PI_TLS.certPem);
+process.on('exit', () => fs.rmSync(TLS_DIR, { recursive: true, force: true }));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -49,9 +58,13 @@ async function waitFor(check, what, timeoutMs = 8000) {
 // `src` is the firmware the board starts with; `reboot` powers it back on
 // after a reset, files intact, the way hardware does. `hooks` adds to or
 // replaces the session's hooks (the firmware-update ones, for instance).
-async function bench(t, { env = {}, onConnection, boardKey = KEY, serverKey = KEY, sessionOptions = {}, src = null, reboot = false, hooks = {} } = {}) {
-    const state = { registrations: [], data: [], frames: [], sockets: [], stdout: [], log: [], exitCode: null };
-    const server = net.createServer((socket) => {
+// `serverTls` is the pair the server presents (null: clear text, like a server
+// from before Phase G); `boardCert` is the certificate file the board pins
+// (null: a board provisioned before Phase G).
+async function bench(t, { env = {}, onConnection, boardKey = KEY, serverKey = KEY, sessionOptions = {}, src = null, reboot = false, hooks = {},
+                          serverTls = PI_TLS, boardCert = PI_CERT_FILE, capture = false } = {}) {
+    const state = { registrations: [], data: [], frames: [], sockets: [], stdout: [], log: [], exitCode: null, tlsErrors: [], wire: [] };
+    const onSocket = (socket) => {
         state.sockets.push(socket);
         const tap = new F.Decoder();
         socket.on('data', (buf) => state.frames.push(...tap.feed(buf)));
@@ -69,12 +82,36 @@ async function bench(t, { env = {}, onConnection, boardKey = KEY, serverKey = KE
         socket.on('close', () => session.connectionLost());
         socket.on('data', (buf) => session.receive(buf));
         state.session = session;
-    });
+    };
+    const server = serverTls
+        ? tls.createServer({ key: serverTls.keyPem, cert: serverTls.certPem, minVersion: 'TLSv1.2' }, onSocket)
+        : net.createServer(onSocket);
+    server.on('tlsClientError', (err) => state.tlsErrors.push(err.message));
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
-    const port = server.address().port;
+    let port = server.address().port;
+
+    // `capture`: the board connects through a relay that keeps every byte that
+    // crosses the network, both ways, as a packet capture would.
+    let relay = null;
+    if (capture) {
+        const target = port;
+        relay = net.createServer((inside) => {
+            const outside = net.connect(target, '127.0.0.1');
+            state.sockets.push(inside, outside);
+            inside.on('data', (b) => { state.wire.push(b); outside.write(b); });
+            outside.on('data', (b) => { state.wire.push(b); inside.write(b); });
+            for (const [a, b] of [[inside, outside], [outside, inside]]) {
+                a.on('end', () => b.end());
+                a.on('error', () => b.destroy());
+            }
+        });
+        await new Promise((r) => relay.listen(0, '127.0.0.1', r));
+        port = relay.address().port;
+    }
 
     const args = ['-u', RUNNER, '--host', '127.0.0.1', '--port', String(port), '--id', ID];
     if (boardKey) args.push('--key', boardKey.toString('hex'));
+    if (boardCert) args.push('--tls-cert', boardCert);
     if (src) args.push('--src', src);
     if (reboot) args.push('--reboot');
     const child = spawn(PYTHON, args,
@@ -94,6 +131,7 @@ async function bench(t, { env = {}, onConnection, boardKey = KEY, serverKey = KE
         child.kill('SIGKILL');
         for (const s of state.sockets) s.destroy();
         server.close();
+        if (relay) relay.close();
     });
 
     const uartRx = (buf) => child.stdin.write(`UART-RX ${buf.toString('hex')}\n`);
@@ -491,3 +529,48 @@ test('an update is never accepted from a server that does not hold the key', { s
     assert.ok(!boardFiles(b).some((n) => n.endsWith('.new')));
     assert.strictEqual(fs.readFileSync(path.join(boardDir(b), 'main.py'), 'utf8'), before);
 });
+
+// --- Phase G: the link is TLS, and the board trusts only its Pi ---------------
+
+test('nothing readable crosses the network: a marker relayed both ways is absent from a capture', { skip }, async (t) => {
+    const b = await bench(t, { capture: true });
+    await waitFor(() => b.state.registrations.length === 1, 'REGISTER over TLS');
+    const marker = 'MechoNet-secret-#1D:OPEN';
+    b.uartRx(Buffer.from(`${marker} to the Pi\n`));
+    await waitFor(() => Buffer.concat(b.state.data).includes(marker), 'the marker at the Pi');
+    b.state.session.sendData(Buffer.from(`${marker} to the device\n`));
+    await waitFor(() => Buffer.concat(b.uartTx()).includes(`${marker} to the device`), 'the marker at the UART');
+    await sleep(100);
+    const wire = Buffer.concat(b.state.wire);
+    assert.ok(wire.length > 500, 'the capture saw the session');
+    assert.strictEqual(wire.indexOf(marker), -1, 'the marker never crosses the network in clear text');
+    assert.strictEqual(wire.indexOf(ID), -1, 'not even the board id in REGISTER');
+    assert.strictEqual(wire[0], 0x16, 'the first byte is a TLS handshake record');
+    assert.ok(b.seen(/Connected successfully \(TLS, the Pi's certificate matches\)/));
+});
+
+test('a server with any other certificate gets nothing, not even REGISTER', { skip }, async (t) => {
+    const b = await bench(t, { serverTls: makeTlsCertificate() });
+    await waitFor(() => b.seen(/Connection failed: TLS: .*is this the Pi this board was plugged into\?/), 'the board to refuse it');
+    await waitFor(() => b.state.tlsErrors.length > 0, 'the server to see the handshake fail');
+    assert.strictEqual(b.state.registrations.length, 0);
+    assert.deepStrictEqual(b.state.frames, [], 'no frame reached the impostor');
+});
+
+test('a server in clear text gets nothing: the board never falls back', { skip }, async (t) => {
+    const b = await bench(t, { serverTls: null });
+    await waitFor(() => b.seen(/Connection failed: TLS:/), 'the board to give up on it');
+    await sleep(300);
+    assert.strictEqual(b.state.registrations.length, 0);
+    assert.deepStrictEqual(b.state.frames, [], 'only a TLS ClientHello was sent, never a frame');
+    assert.ok(!b.seen(/Sending REGISTER/));
+});
+
+test('a board without the Pi\'s certificate says so and never connects', { skip }, async (t) => {
+    const b = await bench(t, { boardCert: null });
+    await waitFor(() => b.seen(/No TLS certificate in config\.json/), 'the boot message');
+    await sleep(1500);
+    assert.strictEqual(b.state.sockets.length, 0, 'no connection at all');
+    assert.ok(!b.seen(/\[TCP\] Connecting/));
+});
+

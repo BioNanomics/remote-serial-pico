@@ -164,7 +164,7 @@ check_running() {   # check_running "label"
 
 fake_pico() {   # fake_pico <args...>: the simulated board, as the login user
     as_pi python3 /srv/ci/fake_pico.py --src "$RSP_ROOT/app/src/pico" --link-dir "$RSP_ROOT/ports" \
-        --host "$BIND_IP" --port "$PORT" "$@"
+        --host "$BIND_IP" --port "$PORT" --tls-cert "$RSP_ROOT/data/tls-cert.pem" "$@"
 }
 
 # What the deployer does when a board is plugged in: record its key. Appending
@@ -211,6 +211,14 @@ expect_ok "key store is 0600 and owned by the service user" \
     test "$(in_root stat -c '%a %U' "$RSP_ROOT/data/pico_secrets.yaml")" = "600 $SVC_USER"
 expect_ok "the login user cannot read the key store" \
     sh -c "! docker exec -u pi '$NAME' cat '$RSP_ROOT/data/pico_secrets.yaml' >/dev/null 2>&1"
+# Phase G: the installer made the Pi's TLS pair, once.
+expect_ok "TLS key is 0600 and owned by the service user" \
+    test "$(in_root stat -c '%a %U' "$RSP_ROOT/data/tls-key.pem")" = "600 $SVC_USER"
+expect_ok "the login user cannot read the TLS key" \
+    sh -c "! docker exec -u pi '$NAME' cat '$RSP_ROOT/data/tls-key.pem' >/dev/null 2>&1"
+expect_ok "TLS certificate is world-readable (it is public) and names remote-serial-pico" \
+    sh -c 'test "$(docker exec "$0" stat -c %a "$1/data/tls-cert.pem")" = 644 && docker exec -u pi "$0" openssl x509 -in "$1/data/tls-cert.pem" -noout -ext subjectAltName | grep -q "DNS:remote-serial-pico"' "$NAME" "$RSP_ROOT"
+TLS_FP=$(in_root sha256sum "$RSP_ROOT/data/tls-cert.pem" | cut -c1-64)
 
 for uf2 in RPI_PICO_W.uf2 RPI_PICO2_W.uf2; do
     expect_ok "firmware cached: $uf2" in_root test -s "$RSP_ROOT/firmware/$uf2"
@@ -246,22 +254,17 @@ refused "an authenticated board on other firmware is refused" "firmware mismatch
 expect_ok "a refused serial id got no port and no line in the serial map" \
     sh -c "! docker exec '$NAME' test -e '$RSP_ROOT/ports/$STRANGER' && ! docker exec '$NAME' grep -q '$STRANGER' '$RSP_ROOT/data/pico_serial_map.yaml'"
 
-# The old v0 registration (unframed "pico_<id>") must get nothing: no port, no reply.
-out=$(as_pi python3 -c "
-import socket, sys
-s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=5)
-s.sendall(b'pico_eeeeeeeeeeeeeeee')
-s.settimeout(15)
-try:
-    data = s.recv(100)
-except socket.timeout:
-    print('STILL-OPEN'); sys.exit(1)
-print('reply', data)
-sys.exit(0 if data == b'' else 1)
-" "$BIND_IP" "$PORT" 2>&1); code=$?
+# A board on firmware from before Phase G talks in clear text: it must get
+# nothing it can read, and no port. The old v0 registration ("pico_<id>",
+# unframed) is clear text too, so the same refusal covers it.
+out=$(fake_pico --clear-text --id eeeeeeeeeeeeeeee --key "$(openssl rand -hex 32)" 2>&1); code=$?
 echo "$out"
-expect_ok "a v0 (unframed) registration gets no reply and is disconnected: no legacy mode" test $code -eq 0
-expect_ok "the v0 serial id got no port" sh -c "! docker exec '$NAME' test -e '$RSP_ROOT/ports/eeeeeeeeeeeeeeee'"
+expect_ok "a clear-text board (firmware before Phase G) is refused: TLS only, no fallback" test $code -eq 0
+out=$(fake_pico --clear-text --id "$PICO_ID" --key "$PICO_KEY" 2>&1); code=$?
+echo "$out"
+expect_ok "even a provisioned board with the right key is refused in clear text" test $code -eq 0
+expect_ok "the clear-text refusal is logged with what to do" in_root grep -q "no TLS.*must be plugged into this Pi" "$RSP_ROOT/data/ptyserver.log"
+expect_ok "the clear-text serial id got no port" sh -c "! docker exec '$NAME' test -e '$RSP_ROOT/ports/eeeeeeeeeeeeeeee'"
 expect_ok "refusals are logged" in_root grep -q "refusing $PICO_ID: it does not hold the device key" "$RSP_ROOT/data/ptyserver.log"
 if in_root grep -rqs -- "$PICO_KEY" "$RSP_ROOT/data/ptyserver.log" "$RSP_ROOT/log" /var/log 2>/dev/null \
    || in_root journalctl --no-pager 2>/dev/null | grep -q -- "$PICO_KEY"; then
@@ -280,7 +283,7 @@ SIM_KEY=$(openssl rand -hex 32)
 in_root sh -c "printf \"%s: '%s'\\n\" '$SIM_ID' '$SIM_KEY' >> '$RSP_ROOT/data/pico_secrets.yaml'"
 start_sim() {   # the stub exits when its stdin closes, so keep one open
     docker exec -d -u pi "$NAME" sh -c "tail -f /dev/null | python3 -u '$RSP_ROOT/app/tools/pico_sim/run_main.py' \
-        --host '$BIND_IP' --port '$PORT' --id '$SIM_ID' --key '$SIM_KEY' >> /tmp/sim.log 2>&1"
+        --host '$BIND_IP' --port '$PORT' --id '$SIM_ID' --key '$SIM_KEY' --tls-cert '$RSP_ROOT/data/tls-cert.pem' >> /tmp/sim.log 2>&1"
 }
 sim_log() { in_root cat /tmp/sim.log 2>/dev/null; }
 wait_sim() {   # wait_sim "regex in the board's own output"
@@ -346,7 +349,7 @@ in_root sh -c "printf \"%s: '%s'\\n\" '$OTA_ID' '$OTA_KEY' >> '$RSP_ROOT/data/pi
 start_old_board() {   # --reboot: power it back on after a reset, files intact, like hardware
     in_root sh -c ': > /tmp/ota.log; chmod 666 /tmp/ota.log'
     docker exec -d -u pi "$NAME" sh -c "tail -f /dev/null | python3 -u '$RSP_ROOT/app/tools/pico_sim/run_main.py' --reboot \
-        --src /srv/ci/old-firmware --host '$BIND_IP' --port '$PORT' --id '$OTA_ID' --key '$OTA_KEY' >> /tmp/ota.log 2>&1"
+        --src /srv/ci/old-firmware --host '$BIND_IP' --port '$PORT' --id '$OTA_ID' --key '$OTA_KEY' --tls-cert '$RSP_ROOT/data/tls-cert.pem' >> /tmp/ota.log 2>&1"
 }
 stop_boards() { in_root sh -c "pkill -f pico_sim/run_main.py; pkill -f 'tail -f /dev/null'; true"; }
 wait_ota() {   # wait_ota "regex in the board's own output" [seconds]
@@ -419,6 +422,8 @@ echo "$out"
 in_root sed -i "s/^TCP_PORT: .*/TCP_PORT: $PORT/" "$RSP_ROOT/config.yaml"
 expect_ok "deployer writes the port from config.yaml into the board's config (issue #10)" grep -q '"PORT": 50123' <<<"$out"
 expect_ok "deployer tells the board to connect to the bind address" grep -q "\"IP_ADDRESS\": \"$BIND_IP\"" <<<"$out"
+expect_ok "deployer gives the board the Pi's TLS certificate (base64 DER of data/tls-cert.pem)" \
+    sh -c 'want=$(docker exec "$0" openssl x509 -in "$1/data/tls-cert.pem" -outform DER | base64 -w0); echo "$2" | grep -q "\"TLS_CERT\": \"$want\""' "$NAME" "$RSP_ROOT" "$out"
 expect_ok "deployer finds rshell next to its own interpreter" grep -q "rshell $RSP_ROOT/venv/bin/rshell" <<<"$out"
 expect_ok "deployer puts the WiFi password on the board" grep -q 'password-delivered True' <<<"$out"
 leak=$(in_root grep -rl -- "$WIFI_PW" "$RSP_ROOT" /tmp /run /var/tmp 2>/dev/null)
@@ -455,6 +460,8 @@ docker restart "$NAME" >/dev/null || die "docker restart failed"
 wait_for_boot
 check_running "after reboot"
 relay "after reboot"
+expect_ok "the Pi's TLS certificate survived the reboot unchanged (boards pin it)" \
+    test "$(in_root sha256sum "$RSP_ROOT/data/tls-cert.pem" | cut -c1-64)" = "$TLS_FP"
 
 # ---------------------------------------------------------------------------
 step "doctor notices breakage"

@@ -1,4 +1,5 @@
-const net = require('net');
+const tls = require('tls');
+const crypto = require('crypto');
 const pty = require('node-pty');
 const fs = require('fs');
 const yaml = require('js-yaml');
@@ -98,6 +99,20 @@ const firmwareUpdate = config.FirmwareUpdate === true;
 // One board at a time, and the next only once the previous one is back from its
 // update; at most two offers per board per server run (see UpdateGate).
 const updates = new UpdateGate({ enabled: firmwareUpdate, maxAttempts: 2, log: (level, msg) => logger[level](msg) });
+
+// Phase G: boards connect over TLS only. They trust exactly this certificate,
+// which the deployer wrote into each one over USB; a board that does not speak
+// TLS (firmware from before Phase G) fails the handshake and gets nothing.
+// Without the pair there is nothing to serve, so the service stops and says so.
+let tlsOptions;
+try {
+    tlsOptions = { key: fs.readFileSync(config.TlsKey || ''), cert: fs.readFileSync(config.TlsCert || ''), minVersion: 'TLSv1.2' };
+    const fp = new crypto.X509Certificate(tlsOptions.cert).fingerprint256.replace(/:/g, '').slice(0, 16).toLowerCase();
+    logger.info(`TLS certificate ${fp}; boards that do not speak TLS or do not trust it are refused`);
+} catch (err) {
+    logger.error(`Cannot load the TLS certificate and key (TlsCert, TlsKey in config.yaml): ${err.message}. Run  sudo remote-serial-pico install  to create them`);
+    setTimeout(() => process.exit(1), 500);   // let the log line out
+}
 logger.info(`Firmware updates over the air are ${firmwareUpdate ? 'ON for every board, one at a time' : 'off (ctl <name> update allows one board)'}`);
 
 function offerUpdate(serialId, info) {
@@ -409,7 +424,11 @@ function listenOnBindAddress() {
         logger.warn(`BindAddress moved from ${boundAddress} to ${target.address}; listening there instead`);
         server.close();
     }
-    const next = net.createServer(onPicoSocket);
+    const next = tls.createServer({ ...tlsOptions, handshakeTimeout: HANDSHAKE_TIMEOUT_MS }, onPicoSocket);
+    next.on('tlsClientError', (err, socket) => {
+        const peer = socket && socket.remoteAddress ? `${socket.remoteAddress}:${socket.remotePort}` : 'a client';
+        logger.warn(`refusing ${peer}: no TLS (${err.code || err.message}). A board on firmware from before encryption must be plugged into this Pi`);
+    });
     next.on('error', (err) => {
         logger.error(`Cannot listen on ${target.address}:${config.TCP_PORT}: ${err.message}`);
         if (server === next) { server = null; boundAddress = null; }   // retried on the next check

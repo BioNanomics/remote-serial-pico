@@ -11,7 +11,7 @@ symlink as an ordinary serial port — every byte written to it comes out of the
 Pico's UART, and every byte the Pico's UART receives shows up on the pty.
 
 ```
-[serial device] --UART 19200--> [Pico W] --WiFi/TCP:50000--> [Pi: PtyServer] --> /opt/remote-serial-pico/ports/<name> -> /dev/pts/N
+[serial device] --UART 19200--> [Pico W] --WiFi/TLS:50000--> [Pi: PtyServer] --> /opt/remote-serial-pico/ports/<name> -> /dev/pts/N
 ```
 
 ## Requirements
@@ -184,6 +184,7 @@ service after editing it: `sudo systemctl restart ptyserver.service`.
 | --- | --- |
 | `PicoSerialMap` | Where the serial-ID → friendly-name map is stored |
 | `PicoSecrets` | Per-device key store, mode `0600`. Written by the deployer each time a board is plugged in |
+| `TlsCert`, `TlsKey` | The Pi's TLS certificate and private key for the link to the boards. `install` creates them once (P-256, self-signed, valid 2000-2099 because a Pico has no clock) and never replaces them; the key is `0600`, the service user's. Every board pins this certificate when it is plugged in, so **replacing it means plugging every board in again** |
 | `StateFile` | Last known firmware and connection state of each board, for `status` |
 | `ControlSocket` | Where `remote-serial-pico ctl` reaches the server |
 | `symlinkDir` | Where the port symlinks are created |
@@ -250,8 +251,9 @@ rule fires [PicoScriptDeployer.py](./src/pi/PicoScriptDeployer.py), which:
    itself).
 2. Generates a new random 256-bit **device key** for this board.
 3. Builds a `config.json` for this one board from those, the address and port
-   the server listens on (`BindAddress` and `TCP_PORT` in `config.yaml`), and
-   the board's USB serial number.
+   the server listens on (`BindAddress` and `TCP_PORT` in `config.yaml`), the
+   board's USB serial number, and the Pi's TLS certificate (`TlsCert`), which
+   the board will trust and nothing else.
 4. Uses `rshell` to copy `config.json` and the firmware (every file named in
    [firmware.json](./src/pico/firmware.json)) onto the board.
 5. Records the key in the key store, so the server will recognise the board.
@@ -350,6 +352,8 @@ Start with `remote-serial-pico doctor`: it checks each of these and prints the f
 | Service is up but `status` says NOT listening | `BindAddress` names an interface with no IPv4 address yet; the server waits for it. Bring the interface up or change `BindAddress` |
 | `Permission denied` opening a port | You are not in the `rspico` group yet: log out and back in after the first install |
 | Nothing in `deployer.log` on plug-in | A board in BOOTSEL/mass-storage mode is not `2e8a:0005`; turn on auto-flash (Part 2, step 1) or flash MicroPython by hand |
+| Log says `refusing <peer>: no TLS (...)` | Something connected without TLS: a board on firmware from before encryption (Phase G), or not a board at all. Plug the board into this Pi once to update it |
+| Board log says `Connection failed: TLS: ... (is this the Pi this board was plugged into?)` | The server's certificate is not the one the board was given: it was plugged into another Pi, or `TlsCert` was replaced. Plug it into this Pi again |
 | Log says `refusing <id>: no device key on record` | The board was never plugged into this Pi (or its key was lost). Plug it in |
 | Log says `refusing <id>: it does not hold the device key` | The board's key and the Pi's differ, or something is impersonating the board. Plug the real board in to re-key it |
 | Log says `refusing <id>: it runs firmware ...` | The board's firmware is not what this Pi deploys. Run `remote-serial-pico ctl <name> update`, or plug it in, or set `FirmwareMismatch: warn` |
@@ -386,7 +390,7 @@ Designed to facilitate communication between a remote device (such as a Raspberr
     * Sends data available in pty to the respective Pico.
     * Writes data received from Pico into corresponding pty.
     * Answers the Pico's `PING` keepalive with `PONG`.
-    * Listens only on `BindAddress`, and records each board's firmware version for `remote-serial-pico status`.
+    * Listens only on `BindAddress`, TLS 1.2 or newer only (a clear-text connection is refused), and records each board's firmware version for `remote-serial-pico status`.
     * Log the commands and responses for each pico; check out the log:
         ```
         tail -f /opt/remote-serial-pico/data/ptyserver.log
@@ -408,7 +412,7 @@ Designed to facilitate communication between a remote device (such as a Raspberr
 
 * **Now, what's the role of the main code in Pico?**
     * Retrieves the network credentials and server details from the `config.json`.
-    * Upon TCP connection, sends a `REGISTER` frame carrying its `Serial-ID`, its `FIRMWARE_VERSION` and a hash of all its firmware files, answers the Pi's challenge with its device key, and accepts the Pi's `REGISTER_ACK` only if it proves the Pi holds that key too. Every byte on the wire travels inside a frame; see [docs/protocol.md](./docs/protocol.md).
+    * Connects with TLS and checks the server's certificate against the one the Pi gave it over USB; any other server, or one without TLS, gets nothing. Then it sends a `REGISTER` frame carrying its `Serial-ID`, its `FIRMWARE_VERSION` and a hash of all its firmware files, answers the Pi's challenge with its device key, and accepts the Pi's `REGISTER_ACK` only if it proves the Pi holds that key too. Every byte on the wire travels inside a frame; see [docs/protocol.md](./docs/protocol.md).
     * Continuously checks for data in TCP and Serial; if it receives data from either, it sends that data to the other, unchanged, inside `DATA` frames. Every frame after the handshake carries an authentication tag; one bad tag drops the connection.
     * Sends a heartbeat (`PING` frame) to the server every 10 seconds to ensure the connection is alive; expects a `PONG` frame back, and reconnects only after three misses in a row.
     * Reconnects automatically if the Pi closes the connection.

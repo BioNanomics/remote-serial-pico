@@ -27,7 +27,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { resolveBindAddress, detectBindInterface, networkOf, isIPv4, readState } = require('./runtime.js');
+const { resolveBindAddress, detectBindInterface, networkOf, isIPv4, readState, makeTlsCertificate } = require('./runtime.js');
 
 // The only place the default install root is written down. --root or
 // REMOTE_SERIAL_PICO_ROOT overrides it; after that the systemd unit remembers.
@@ -60,8 +60,10 @@ const SYSTEM = Object.freeze({
     aptPackages: ['python3', 'python3-venv', 'python3-pip', 'build-essential', 'udisks2']
 });
 
-const CONFIG_KEYS = ['PicoSerialMap', 'PicoSecrets', 'StateFile', 'ControlSocket', 'symlinkDir', 'FirmwareDir', 'DeployerLog',
+const CONFIG_KEYS = ['PicoSerialMap', 'PicoSecrets', 'StateFile', 'ControlSocket', 'TlsCert', 'TlsKey', 'symlinkDir', 'FirmwareDir', 'DeployerLog',
     'SyslogDir', 'CustomlogDir', 'TCP_PORT', 'BindAddress'];
+
+
 
 // ---------------------------------------------------------------------------
 // small helpers
@@ -625,6 +627,74 @@ function stepState(ctx) {
     return done.length ? { result: 'changed', detail: `initialised ${done.join(', ')}` } : { result: 'ok', detail: 'serial map and key store present (left alone)' };
 }
 
+// The Pi's TLS certificate and key: created once, never replaced (every board
+// pins the certificate; a new one means plugging every board in again). A
+// half-present pair is reported, not repaired, so a key is never overwritten.
+function stepTls(ctx) {
+    const conf = readConfig(ctx) || {};
+    const { TlsCert: cert, TlsKey: key } = conf;
+    if (!cert || !key) return { result: 'failed', detail: 'config.yaml has no TlsCert / TlsKey key; add them from src/pi/config.example.yaml' };
+    const svc = ctx.cfg.serviceUser;
+    const want = ctx.ids(svc);
+    const haveCert = ctx.fsx.existsSync(cert), haveKey = ctx.fsx.existsSync(key);
+    if (haveCert !== haveKey) {
+        return { result: 'failed', detail: `${haveCert ? key : cert} is missing but ${haveCert ? cert : key} is there; restore it from a backup, or delete both to make a new pair (then plug every board in again)` };
+    }
+    let made = false;
+    if (!haveCert) {
+        ctx.fsx.mkdirSync(path.dirname(cert), { recursive: true });
+        // runtime.makeTlsCertificate: valid 2000-2099, because a board has no
+        // clock (MicroPython starts at 2021); boards pin this exact
+        // certificate, so the dates add nothing to its security.
+        const { certPem, keyPem } = makeTlsCertificate();
+        const tmpKey = `${key}.new`, tmpCert = `${cert}.new`;
+        for (const f of [tmpKey, tmpCert]) { try { ctx.fsx.unlinkSync(f); } catch { /* not there */ } }
+        ctx.fsx.writeFileSync(tmpKey, keyPem, { mode: 0o600, flag: 'wx' });
+        ctx.fsx.writeFileSync(tmpCert, certPem, { mode: 0o644, flag: 'wx' });
+        ctx.fsx.renameSync(tmpKey, key);
+        ctx.fsx.renameSync(tmpCert, cert);
+        made = true;
+    }
+    let fixed = false;
+    for (const [file, mode] of [[key, 0o600], [cert, 0o644]]) {
+        const st = ctx.fsx.statSync(file);
+        if ((st.mode & 0o777) !== mode) { ctx.fsx.chmodSync(file, mode); fixed = true; }
+        if (want && (st.uid !== want.uid || st.gid !== want.gid)) {
+            const group = ctx.run('id', ['-gn', svc]).stdout || svc;
+            const r = ctx.run('chown', [`${svc}:${group}`, file]);
+            if (r.status !== 0) return { result: 'failed', detail: `chown ${file}: ${lastLine(r.stderr)}` };
+            fixed = true;
+        }
+    }
+    const info = tlsCertInfo(ctx.fsx, cert, key);
+    if (!info.ok) return { result: 'failed', detail: info.detail };
+    if (made) { ctx.flags.configChanged = true; return { result: 'changed', detail: `created ${path.basename(cert)} (${info.detail})` }; }
+    return fixed ? { result: 'changed', detail: `fixed ownership/mode of the TLS key and certificate (${info.detail})` }
+                 : { result: 'ok', detail: `${path.basename(cert)} present (${info.detail})` };
+}
+
+// Whether the pair is usable by boards: parses, belongs together, and is
+// valid for any date a board can believe. detail names the fingerprint.
+function tlsCertInfo(fsx, certPath, keyPath) {
+    let x509, priv;
+    try { x509 = new crypto.X509Certificate(fsx.readFileSync(certPath)); } catch (e) { return { ok: false, detail: `${certPath} is not a certificate: ${e.message}` }; }
+    // doctor runs as the login user, who must not be able to read the key: then
+    // only its owner and mode are checked (by the caller), not that it matches.
+    let keyText = null;
+    try { keyText = fsx.readFileSync(keyPath); } catch (e) {
+        if (e.code !== 'EACCES') return { ok: false, detail: `${keyPath} is not a private key: ${e.message}` };
+    }
+    if (keyText) {
+        try { priv = crypto.createPrivateKey(keyText); } catch (e) { return { ok: false, detail: `${keyPath} is not a private key: ${e.message}` }; }
+        if (!x509.checkPrivateKey(priv)) return { ok: false, detail: `${keyPath} does not belong to ${certPath}` };
+    }
+    const from = new Date(x509.validFrom), to = new Date(x509.validTo);
+    if (from.getUTCFullYear() > 2020 || to.getUTCFullYear() < 2099) {
+        return { ok: false, detail: `${certPath} is valid ${x509.validFrom} to ${x509.validTo}; a board has no clock and needs 2000-2099 (delete both files and run install to make a new pair, then plug every board in again)` };
+    }
+    return { ok: true, detail: `SHA-256 ${x509.fingerprint256.replace(/:/g, '').slice(0, 16).toLowerCase()}…, valid ${from.getUTCFullYear()}-${to.getUTCFullYear()}` };
+}
+
 function stepUdevRules(ctx) {
     const rules = renderedRules(ctx);
     if (rules.length === 0) return { result: 'failed', detail: `no *.rules.in files found in ${ctx.cfg.appDir}/src/pi` };
@@ -821,6 +891,7 @@ const INSTALL_STEPS = [
     ['rshell venv', stepVenv],
     ['config.yaml', stepConfig],
     ['serial map, key store', stepState],
+    ['TLS certificate', stepTls],
     ['udev rules', stepUdevRules],
     ['firewall', stepFirewall],
     ['systemd service', stepService],
@@ -934,6 +1005,14 @@ function doctorChecks(ctx) {
             sec ? `sudo chown ${c.serviceUser} ${conf.PicoSecrets} && sudo chmod 600 ${conf.PicoSecrets}` : reinstall);
 
         add('serial map', !!(conf.PicoSerialMap && stat(conf.PicoSerialMap)), conf.PicoSerialMap || 'PicoSerialMap', reinstall);
+
+        const tk = conf.TlsKey ? stat(conf.TlsKey) : null;
+        const tc = conf.TlsCert ? stat(conf.TlsCert) : null;
+        const tkOk = !!tk && (tk.mode & 0o777) === 0o600 && !!svc && tk.uid === svc.uid;
+        const tInfo = tk && tc ? tlsCertInfo(fsx, conf.TlsCert, conf.TlsKey) : { ok: false, detail: `${!tc ? (conf.TlsCert || 'TlsCert') : (conf.TlsKey || 'TlsKey')} missing` };
+        add('TLS certificate', tInfo.ok && tkOk,
+            !tInfo.ok ? tInfo.detail : tkOk ? `${conf.TlsCert} (${tInfo.detail})` : `${conf.TlsKey} is mode ${(tk.mode & 0o777).toString(8)}, owner uid ${tk.uid}; must be 600 and owned by ${c.serviceUser}`,
+            tInfo.ok ? `sudo chown ${c.serviceUser} ${conf.TlsKey} && sudo chmod 600 ${conf.TlsKey}` : reinstall);
 
         add('syslog socket', !!(conf.SyslogDir && fsx.existsSync(conf.SyslogDir)), conf.SyslogDir || 'SyslogDir', 'PtyServer logs to syslog; is rsyslog/journald listening on /dev/log?');
     }
@@ -1098,7 +1177,7 @@ module.exports = {
     resolveUser, parseArgs, readInstalledUnit, makeContext,
     fillTemplate, renderConfig, renderUnit, renderedRules, renderFirewall, renderFirewallUnit,
     treeFiles, treeHash, readStamp,
-    packageInstalled, stepAptPackages, stepServiceUser, stepDirectories, stepApp, stepVenv, stepConfig, missingConfigLines, stepState,
+    packageInstalled, stepAptPackages, stepServiceUser, stepDirectories, stepApp, stepVenv, stepConfig, missingConfigLines, stepState, stepTls, tlsCertInfo,
     stepUdevRules, stepFirewall, stepService, stepVerify, stepFirmware, listeners, listenState, picoSubnet,
     INSTALL_STEPS, install, doctorChecks, doctor, status, usage, controlSocketPath, readConfig
 };
