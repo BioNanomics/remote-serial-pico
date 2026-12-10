@@ -9,6 +9,9 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import PicoScriptDeployer as D  # noqa: E402
 
+# A public certificate only (no private key in the repo), as `install` makes one.
+TLS_CERT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'test', 'fixtures', 'tls-cert.pem'))
+
 
 def fake_run(table):
     """A stand-in for run(): maps a command tuple to its output (None = missing/failing)."""
@@ -238,7 +241,7 @@ class TestConfigAndTransfer(unittest.TestCase):
         conf = os.path.join(self.tmp.name, 'config.yaml')
         with open(conf, 'w') as fh:
             fh.write(f"TCP_PORT: 6001\nBindAddress: '10.42.0.1'\nDeployerLog: '{log}'\n"
-                     f"PicoSecrets: '{os.path.join(self.tmp.name, 'pico_secrets.yaml')}'\n")
+                     f"PicoSecrets: '{os.path.join(self.tmp.name, 'pico_secrets.yaml')}'\nTlsCert: '{TLS_CERT}'\n")
         seen = {}
 
         def fake_cp(cmd, **kw):
@@ -260,6 +263,8 @@ class TestConfigAndTransfer(unittest.TestCase):
             D.LOG_PATH = old_log
         self.assertEqual((seen['config']['PORT'], seen['config']['IP_ADDRESS'], seen['config']['PICO_ID']),
                          (6001, '10.42.0.1', 'e661abcd'))
+        self.assertEqual(seen['config']['TLS_CERT'], D.board_tls_cert(TLS_CERT), 'the board learns which certificate to trust')
+        self.assertIn('tls=' + D.tls_fingerprint(D.board_tls_cert(TLS_CERT)), open(log).read(), 'the fingerprint is logged')
         self.assertEqual(seen['mode'], 0o700)
         self.assertFalse(os.path.exists(seen['dir']), 'the directory holding the WiFi password must be removed')
         self.assertEqual([os.path.basename(x) for x in seen['cmd'][4:-1]],
@@ -303,7 +308,7 @@ class TestConfigAndTransfer(unittest.TestCase):
         self.key_store = os.path.join(self.tmp.name, 'pico_secrets.yaml')
         with open(conf, 'w') as fh:
             fh.write(f"TCP_PORT: 6001\nBindAddress: '10.42.0.1'\nDeployerLog: '{self.log}'\nPicoSecrets: '{self.key_store}'\n"
-                     f"DeployState: '{os.path.join(self.tmp.name, 'deployed')}'\n")
+                     f"DeployState: '{os.path.join(self.tmp.name, 'deployed')}'\nTlsCert: '{TLS_CERT}'\n")
         return conf
 
     def test_every_board_gets_its_own_key_and_a_forced_redeploy_rotates_it(self):
@@ -346,6 +351,25 @@ class TestConfigAndTransfer(unittest.TestCase):
             self.assertEqual(D.main(['--config', conf, '/dev/ttyACM0', '2e8a', '0005', 'e661abcd']), 1)
         cc.assert_not_called()
         self.assertIn('No PicoSecrets', self._log())
+
+    def test_without_a_tls_certificate_nothing_is_deployed(self):
+        conf = os.path.join(self.tmp.name, 'config.yaml')
+        for line in ('', f"TlsCert: '{os.path.join(self.tmp.name, 'missing.pem')}'\n"):
+            with open(conf, 'w') as fh:
+                fh.write(f"TCP_PORT: 6001\nDeployerLog: '{self.log}'\nPicoSecrets: '{os.path.join(self.tmp.name, 'k.yaml')}'\n" + line)
+            with mock.patch.object(D.subprocess, 'check_call') as cc:
+                self.assertEqual(D.main(['--config', conf, '/dev/ttyACM0', '2e8a', '0005', 'e661abcd']), 1)
+            cc.assert_not_called()
+        self.assertIn('No usable TLS certificate', self._log())
+
+    def test_the_board_gets_the_pis_certificate_as_base64_der(self):
+        import base64
+        import hashlib
+        import ssl
+        b64 = D.board_tls_cert(TLS_CERT)
+        der = base64.b64decode(b64)
+        self.assertEqual(der, ssl.PEM_cert_to_DER_cert(open(TLS_CERT).read()))
+        self.assertEqual(D.tls_fingerprint(b64), hashlib.sha256(der).hexdigest()[:16])
 
 
     def test_transfer_reports_failure_honestly(self):
@@ -421,7 +445,7 @@ class TestSkipUnchangedDeploy(unittest.TestCase):
         self.conf = os.path.join(d, 'config.yaml')
         with open(self.conf, 'w') as fh:
             fh.write(f"TCP_PORT: 50000\nDeployerLog: '{os.path.join(d, 'deployer.log')}'\n"
-                     f"DeployState: '{self.state}'\nPicoSecrets: '{self.key_store}'\n")
+                     f"DeployState: '{self.state}'\nPicoSecrets: '{self.key_store}'\nTlsCert: '{TLS_CERT}'\n")
         # What update_config_json would write for this board: WiFi and address.
         self.wifi = 'office'
         self.calls = []

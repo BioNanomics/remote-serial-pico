@@ -10,7 +10,7 @@ modules, and executes main.py there. socket, select, time and json are the
 real CPython modules, which is the point: the relay loop, the framing and
 the reconnect logic run unmodified.
 
-    python3 tools/pico_sim/run_main.py --host 127.0.0.1 --port 50000 --id e6614103e71d2c2f
+    python3 tools/pico_sim/run_main.py --host 127.0.0.1 --port 50000 --id e6614103e71d2c2f --tls-cert cert.pem
 
 Talk to the fake UART over stdin/stdout, see machine.py.
 
@@ -69,6 +69,8 @@ def main():
     ap.add_argument('--id', default='e6614103e71d2c2f')
     ap.add_argument('--src', default=PICO_SRC, help='directory holding main.py and friends')
     ap.add_argument('--key', default=None, help='device key, 64 hex characters; omit for an unprovisioned board')
+    ap.add_argument('--tls-cert', default=None,
+                    help="the Pi's certificate (PEM) the board pins, as the deployer writes it; omit for a board without one")
     ap.add_argument('--reboot', action='store_true',
                     help='power the board back on after a reset, keeping its files, like real hardware '
                          '(needed to follow a firmware update through its restart)')
@@ -94,6 +96,11 @@ def main():
               'BOOT_GRACE_S': 0}   # no deployer to wait for here
     if args.key:
         config['KEY'] = args.key
+    if args.tls_cert:
+        import base64
+        import ssl
+        with open(args.tls_cert) as fh:
+            config['TLS_CERT'] = base64.b64encode(ssl.PEM_cert_to_DER_cert(fh.read())).decode('ascii')
     if os.environ.get('PICO_SIM_TRIAL_REGISTER_S'):   # short trial window for tests
         config['TRIAL_REGISTER_S'] = float(os.environ['PICO_SIM_TRIAL_REGISTER_S'])
     with open(os.path.join(board, 'config.json'), 'w') as fh:

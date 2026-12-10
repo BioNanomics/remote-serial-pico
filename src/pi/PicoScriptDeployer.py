@@ -30,6 +30,7 @@ Ethernet. Both cases are handled: credentials come from NetworkManager if it
 knows them and from hostapd.conf if it does not, and the address handed to the
 Pico is the one on the WiFi interface, which is the only one a Pico can reach.
 """
+import base64
 import datetime
 import fcntl
 import hashlib
@@ -38,6 +39,7 @@ import os
 import secrets
 import shutil
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -406,7 +408,7 @@ def deploy_digest(files, settings_path, key):
     return h.hexdigest()
 
 
-def update_config_json(pico_serial_id, path, port, run=run, timeout=30, get_ip=None, template=None, key=None):
+def update_config_json(pico_serial_id, path, port, run=run, timeout=30, get_ip=None, template=None, key=None, tls_cert=None):
     """Write one board's config.json to `path`: this Pi's WiFi and address, the
     server's port, the board's serial number and its device key. Values that
     cannot be discovered stay as the template's placeholders, and that is logged.
@@ -426,6 +428,8 @@ def update_config_json(pico_serial_id, path, port, run=run, timeout=30, get_ip=N
     config_data['PICO_ID'] = str(pico_serial_id)
     if key:
         config_data['KEY'] = key
+    if tls_cert:
+        config_data['TLS_CERT'] = tls_cert
 
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
     with os.fdopen(fd, 'w') as fh:
@@ -433,12 +437,28 @@ def update_config_json(pico_serial_id, path, port, run=run, timeout=30, get_ip=N
 
     log_message(f'config.json: ssid={ssid or "UNKNOWN"} psk={"set" if psk else "UNKNOWN"} '
                 f'(via {source}) ip={ip_address or "UNKNOWN"} port={int(port)} pico_id={pico_serial_id}'
-                + (' key=new' if key else ''))
+                + (' key=new' if key else '')
+                + (f' tls={tls_fingerprint(tls_cert)}' if tls_cert else ''))
     if not (ssid and psk):
         log_message('WARNING: WiFi credentials not found on this Pi; the Pico will not be able to join WiFi')
     if not ip_address:
         log_message('WARNING: no network route yet; config.json has no usable IP_ADDRESS')
     return bool(ssid and psk and ip_address)
+
+
+def board_tls_cert(cert_path):
+    """The Pi's TLS certificate as the board stores it: base64 of the DER
+    bytes (what MicroPython's load_verify_locations(cadata=...) takes). Public,
+    so it may be logged; the private key never leaves the Pi."""
+    with open(cert_path) as fh:
+        pem = fh.read()
+    der = ssl.PEM_cert_to_DER_cert(pem)
+    return base64.b64encode(der).decode('ascii')
+
+
+def tls_fingerprint(board_cert):
+    """First 16 hex digits of the certificate's SHA-256, as doctor shows it."""
+    return hashlib.sha256(base64.b64decode(board_cert)).hexdigest()[:16]
 
 
 def transfer_script_to_pico(port, config_path, extra=()):
@@ -572,6 +592,15 @@ def main(argv=None):
                     'and the server refuses a board without one; Pico scripts NOT deployed')
         return 1
 
+    # Phase G: the board talks to this Pi only over TLS and trusts only this
+    # Pi's certificate. Without it the board could never connect: no deploy.
+    try:
+        tls_cert = board_tls_cert(config.get('TlsCert') or '')
+    except (OSError, ValueError) as err:
+        log_message(f'No usable TLS certificate (TlsCert in config.yaml): {err}. '
+                    'Run `sudo remote-serial-pico install` to create it; Pico scripts NOT deployed')
+        return 1
+
     # A directory only root can enter, so nobody can swap config.json for a
     # symlink between writing it and rshell reading it.
     workdir = tempfile.mkdtemp(prefix='pico-deploy-')
@@ -584,7 +613,7 @@ def main(argv=None):
         # re-enumerate again, forever. A board whose key was removed from the
         # store no longer matches, and is redeployed with a new one.
         settings = os.path.join(workdir, 'settings.json')
-        update_config_json(pico_serial_id, settings, port, get_ip=lambda: address_for_picos(bind))
+        update_config_json(pico_serial_id, settings, port, get_ip=lambda: address_for_picos(bind), tls_cert=tls_cert)
         # boot.py too: it is only ever copied over USB, so a change to it must
         # count as a change here or no board would get it.
         files = [os.path.join(PICO_SRC_DIR, name) for name in firmware_files() + usb_only_files()]

@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const I = require('./installer.js');
+const R = require('./runtime.js');
 
 const REPO = path.resolve(__dirname, '..', '..');
 const ME = { uid: process.getuid(), gid: process.getgid() };
@@ -433,6 +434,59 @@ test('stepState initialises the key store 0600 and the serial map, then never to
     assert.strictEqual(I.stepState(ctx).result, 'changed', 'a readable key store is closed again');
     assert.strictEqual(fs.statSync(conf.PicoSecrets).mode & 0o777, 0o600);
     assert.strictEqual(fs.readFileSync(conf.PicoSecrets, 'utf8'), 'e661aaaa: 00ff\n');
+});
+
+test('stepTls creates the Pi\'s certificate once, valid 2000-2099, key 0600, and never replaces it', () => {
+    const d = tmp(); const ctx = ctxIn(d);
+    installedTree(ctx); I.stepConfig(ctx);
+    const conf = I.parseFlatYaml(fs.readFileSync(ctx.cfg.configPath, 'utf8'));
+    const first = I.stepTls(ctx);
+    assert.strictEqual(first.result, 'changed', first.detail);
+    assert.match(first.detail, /valid 2000-2099/);
+    assert.strictEqual(fs.statSync(conf.TlsKey).mode & 0o777, 0o600);
+    assert.strictEqual(fs.statSync(conf.TlsCert).mode & 0o777, 0o644);
+    const x = new crypto.X509Certificate(fs.readFileSync(conf.TlsCert));
+    assert.strictEqual(new Date(x.validFrom).getUTCFullYear(), 2000, 'a board without a clock must accept it');
+    assert.strictEqual(new Date(x.validTo).getUTCFullYear(), 2099);
+    assert.match(x.subjectAltName, /DNS:remote-serial-pico/, 'the name the board checks');
+    assert.ok(x.checkPrivateKey(crypto.createPrivateKey(fs.readFileSync(conf.TlsKey))));
+    assert.ok(!ctx.run.calls.some((c) => c.startsWith('openssl')), 'no openssl needed');
+
+    const before = fs.readFileSync(conf.TlsCert, 'utf8');
+    assert.strictEqual(I.stepTls(ctx).result, 'ok');
+    assert.strictEqual(fs.readFileSync(conf.TlsCert, 'utf8'), before, 'a re-run keeps the certificate every board pins');
+
+    fs.chmodSync(conf.TlsKey, 0o644);
+    assert.strictEqual(I.stepTls(ctx).result, 'changed', 'a readable key is closed again');
+    assert.strictEqual(fs.statSync(conf.TlsKey).mode & 0o777, 0o600);
+    assert.strictEqual(fs.readFileSync(conf.TlsCert, 'utf8'), before);
+});
+
+test('stepTls reports a half-present pair instead of overwriting the key', () => {
+    const d = tmp(); const ctx = ctxIn(d);
+    installedTree(ctx); I.stepConfig(ctx);
+    const conf = I.parseFlatYaml(fs.readFileSync(ctx.cfg.configPath, 'utf8'));
+    I.stepTls(ctx);
+    const key = fs.readFileSync(conf.TlsKey, 'utf8');
+    fs.unlinkSync(conf.TlsCert);
+    const r = I.stepTls(ctx);
+    assert.strictEqual(r.result, 'failed');
+    assert.match(r.detail, /tls-cert\.pem is missing but .*tls-key\.pem is there/);
+    assert.strictEqual(fs.readFileSync(conf.TlsKey, 'utf8'), key, 'the key is untouched');
+});
+
+test('tlsCertInfo refuses a certificate a board without a clock would reject, or a key that does not match', () => {
+    const d = tmp();
+    const write = (name, pair) => { fs.writeFileSync(path.join(d, `${name}.crt`), pair.certPem); fs.writeFileSync(path.join(d, `${name}.key`), pair.keyPem); };
+    write('short', R.makeTlsCertificate({ notBefore: new Date(Date.UTC(2026, 0, 1)), notAfter: new Date(Date.UTC(2027, 0, 1)) }));
+    write('long', R.makeTlsCertificate());
+    assert.match(I.tlsCertInfo(fs, path.join(d, 'short.crt'), path.join(d, 'short.key')).detail, /needs 2000-2099/);
+    assert.ok(I.tlsCertInfo(fs, path.join(d, 'long.crt'), path.join(d, 'long.key')).ok);
+    assert.match(I.tlsCertInfo(fs, path.join(d, 'long.crt'), path.join(d, 'short.key')).detail, /does not belong/);
+    // As the login user the key is unreadable (EACCES): the certificate alone is checked.
+    const noRead = { ...fs, readFileSync: (p, ...a) => { if (p.endsWith('.key')) { const e = new Error('EACCES: permission denied'); e.code = 'EACCES'; throw e; } return fs.readFileSync(p, ...a); } };
+    assert.ok(I.tlsCertInfo(noRead, path.join(d, 'long.crt'), path.join(d, 'long.key')).ok);
+    assert.match(I.tlsCertInfo(noRead, path.join(d, 'short.crt'), path.join(d, 'long.key')).detail, /needs 2000-2099/);
 });
 
 test('stepUdevRules installs the rendered rules and reloads only when something changed', () => {

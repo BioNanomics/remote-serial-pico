@@ -3,6 +3,8 @@ import network
 import os
 import socket
 import select
+import ssl
+import binascii
 import time
 import json
 import machine
@@ -41,6 +43,19 @@ if DEVICE_KEY is not None and len(DEVICE_KEY) != auth.KEY_LEN:
     DEVICE_KEY = None
 if DEVICE_KEY is None:
     print("[MAIN] No device key in config.json; the Pi will refuse this board until it is provisioned")
+
+# Phase G: the link to the Pi is TLS, and the only certificate this board
+# trusts is the Pi's own, which the Pi wrote here over USB (base64 of the DER
+# bytes). It is its own CA, so no other server can pass. There is no clear-text
+# fallback: without it the board does not connect at all. The certificate is
+# valid 2000-2099 because the board has no clock.
+TLS_NAME = 'remote-serial-pico'
+try:
+    TLS_CERT = binascii.a2b_base64(config.get('TLS_CERT') or '') or None
+except Exception:
+    TLS_CERT = None
+if TLS_CERT is None:
+    print("[MAIN] No TLS certificate in config.json; this board cannot reach the Pi until it is plugged into it")
 
 # Initialize UART and onboard LED. The serial settings are 19200 8N1 unless a
 # `uart set ... --save` control command stored others in config.json; settings
@@ -206,10 +221,25 @@ connect_wifi()
 # hammered by every Pico in the building at once.
 tcp_backoff = Backoff(base=1, cap=30)
 
+def tls_wrap(sock):
+    """The connected socket inside TLS, checked against the Pi's certificate.
+    A context per connection: it is small, and nothing stays allocated while
+    the board is offline. Collect first: a handshake needs 35-45 KB at its
+    peak (docs/phase-g-encryption.md)."""
+    gc.collect()
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.load_verify_locations(cadata=TLS_CERT)
+    return ctx.wrap_socket(sock, server_hostname=TLS_NAME)
+
 def create_tcp_connection():
     attempt = 1
     while True:
         wdt.feed()
+        if TLS_CERT is None:
+            # Never fall back to clear text; the Pi would refuse it anyway.
+            sleep_fed(30)
+            continue
         if not wlan.isconnected():
             # WiFi dropped out from under us (AP rebooted, moved out of
             # range). No point retrying TCP until it is back.
@@ -220,8 +250,12 @@ def create_tcp_connection():
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.settimeout(SOCKET_TIMEOUT)
             sock.connect((IP_ADDRESS, TCP_PORT))
+            try:
+                sock = tls_wrap(sock)
+            except Exception as e:
+                raise OSError(f"TLS: {e} (is this the Pi this board was plugged into?)")
             led.on()
-            print("[TCP] Connected successfully")
+            print("[TCP] Connected successfully (TLS, the Pi's certificate matches)")
             tcp_backoff.reset()
             return sock
         except Exception as e:
@@ -243,8 +277,14 @@ class Board:
     def status(self):
         try: rssi = wlan.status('rssi')
         except Exception: rssi = None
-        try: free = gc.mem_free()
-        except Exception: free = None
+        try:
+            # Collect first: mem_free() alone also counts garbage not yet
+            # collected, so it swung by tens of KB between readings and
+            # under-reported the real headroom (Phase G bench test).
+            gc.collect()
+            free = gc.mem_free()
+        except Exception:
+            free = None
         return {
             'fw': FIRMWARE_VERSION,
             'hash': FIRMWARE_HASH,
@@ -408,6 +448,17 @@ REGISTER_TIMEOUT = 10     # seconds for the whole handshake (challenge, response
 REFUSED_DELAY = 30        # extra seconds to wait after the Pi refused us; it will not change its mind in 1 s
 RECV_SIZE = 256           # bytes per recv(); frames up to 1033 bytes arrive across several reads
 
+def recv_buffered(s):
+    """One read, plus whatever TLS has already decrypted. A TLS record can hold
+    more than RECV_SIZE bytes, and the rest waits inside the TLS layer where
+    poll() on the network socket cannot see it. MicroPython's TLS socket counts
+    that buffer in poll() itself; CPython's (the simulator) has pending()."""
+    data = s.recv(RECV_SIZE)
+    pending = getattr(s, 'pending', None)
+    while data and pending and pending():
+        data += s.recv(RECV_SIZE)
+    return data
+
 while True:
     s = create_tcp_connection()
     poller = select.poll()
@@ -467,7 +518,7 @@ while True:
             # second instead of backing off.
             for _, event in poller.poll(POLL_TIMEOUT_MS):
                 if event & select.POLLIN:
-                    data = s.recv(RECV_SIZE)
+                    data = recv_buffered(s)
                     if data:
                         for kind, value in link.receive(data):
                             handle_server_event(s, heartbeat, kind, value)
