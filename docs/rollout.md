@@ -30,9 +30,9 @@ wire. Before the first board is installed anywhere.
 - Record the release's firmware hash (`remote-serial-pico status` and the
   server log print it). Every board in the field should report exactly this
   hash; a different one is refused (`FirmwareMismatch: refuse`).
-- All firmware phases (B–G) ship in this one image, so each board needs a
-  single USB provisioning (#19: "batch the firmware-side phases into as few
-  reflashes as possible").
+- All firmware phases (B–G) and setup mode (#41) ship in this one image, so
+  each board needs a single USB provisioning (#19: "batch the firmware-side
+  phases into as few reflashes as possible").
 
 ## 3. Bench run on the release build
 
@@ -50,11 +50,39 @@ Pi and bench board, as done for the earlier phases
       `--save`), `reboot`, `listen`.
 - [ ] Over the air: an update, a deliberately broken image rolled back by
       `boot.py`, two boards updated strictly one after the other.
-- [ ] Encryption: a packet capture shows no serial command in clear text.
+- [ ] Encryption: a packet capture shows no serial command in clear text, and
+      an over-the-air update still works.
+- [ ] Setup mode (#41), one board per level: `high` refuses a setup request;
+      `secure` asks for a new passcode, then joins the network given on the
+      page and keeps it across a power cycle; `open` shows its status without
+      passwords. Setup mode starts by itself when every network fails, and
+      closes after 10 minutes unused.
 - [ ] A wrong or missing device key is refused; a board on other firmware is
       refused.
 
-## 4. One production canary
+## 4. Choose each board's security level
+
+Before a board is plugged into its Pi for the first time, decide what it may do
+when it cannot join WiFi (#41, [Setup mode](setup-portal.md)). It is set in the
+Pi's `config.yaml` and delivered with the USB provisioning:
+
+```yaml
+PicoSecurity: high                       # the default for every board
+PicoSecurity.<serial>: secure            # only for the boards that differ
+```
+
+- `high` for anything that acts on the world (blinds, lights, locks): it never
+  offers a setup network, so nobody nearby can move it to another network.
+  After a WiFi change it is fixed over USB.
+- `secure` where someone changing the WiFi would be a nuisance, not a danger:
+  a setup network protected by a passcode, which must be changed on first use.
+- `open` only for read-only devices: an open setup network that also shows the
+  board's status.
+
+Write the chosen level next to each board's serial in the installation notes.
+Changing it later is another USB provisioning.
+
+## 5. One production canary
 
 - One Pi and one board in a real location, on the release build, with
   `FirmwareUpdate: false`.
@@ -64,10 +92,11 @@ Pi and bench board, as done for the earlier phases
   growing; "connections since boot" and "serial read errors" stay low).
 - Go on only if it ran the whole period without a visit.
 
-## 5. The rest
+## 6. The rest
 
-- Provision each remaining board over USB on its Pi (one plug-in each), mount
-  it, check it in `status`.
+- Provision each remaining board over USB on its Pi (one plug-in each), with
+  its security level from step 4 already in `config.yaml`; mount it, check it
+  in `status`.
 - Keep `FirmwareUpdate: false`. For a later firmware change: release build →
   bench run → `ctl <board> update` on the canary → watch → then
   `FirmwareUpdate: true`. The server updates one board at a time and starts
@@ -84,11 +113,16 @@ Pi and bench board, as done for the earlier phases
   `sudo remote-serial-pico install`); `config.yaml`, the serial map and the
   key store are kept.
 - The WiFi password changes: [When the WiFi password changes](wifi-password-change.md).
+  A `secure` or `open` board offers its setup network once every network has
+  failed, and is given the new password from a phone
+  ([Setup mode](setup-portal.md)); a `high` board needs its Pi and the USB
+  cable.
 
 ## Checklist (mirrors #19)
 
 - [ ] Protocol frozen (after Phase G)
 - [ ] Release build tagged, firmware hash recorded
 - [ ] Bench run on the release build passed
+- [ ] Security level chosen and recorded for every board
 - [ ] Canary installed and watched
 - [ ] Remaining boards provisioned and mounted
