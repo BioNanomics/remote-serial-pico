@@ -5,7 +5,7 @@ const yaml = require('js-yaml');
 const path = require('path');
 const { PicoSession } = require('./session.js');
 const { ControlServer } = require('./control.js');
-const { configPathFrom, resolveBindAddress, StateFile, readState, sharePtyWithGroup, firmwareHash, SecretStore } = require('./runtime.js');
+const { configPathFrom, resolveBindAddress, StateFile, readState, sharePtyWithGroup, firmwareHash, firmwareBundle, SecretStore, UpdateGate, guardHandshake } = require('./runtime.js');
 
 const { createLogger, format, transports } = require('winston');
 const { combine, timestamp, printf } = format;
@@ -82,10 +82,60 @@ secrets.onError = (err) => logger.error(`Could not read the key store ${config.P
 // hash. FirmwareMismatch in config.yaml: 'refuse' (the default) turns away a
 // board running anything else until it is plugged in again; 'warn' serves it
 // and logs.
-const canonicalFirmware = firmwareHash(path.join(__dirname, '..', 'pico'));
+const picoSourceDir = path.join(__dirname, '..', 'pico');
+const canonicalFirmware = firmwareHash(picoSourceDir);
 const firmwareMismatch = config.FirmwareMismatch === 'warn' ? 'warn' : 'refuse';
 state.expectedHash = canonicalFirmware;
 logger.info(`Firmware this Pi deploys has hash ${canonicalFirmware}; a board reporting another is ${firmwareMismatch === 'warn' ? 'served with a warning' : 'refused'}`);
+
+// Firmware updates over the air (issue #19 Phase F). Off unless FirmwareUpdate
+// is true in config.yaml; `remote-serial-pico ctl <name> update` allows one
+// board once regardless, which is how a single canary is done first. A board
+// is only ever updated at registration, before any serial data moves, and
+// only one board at a time: the others are told to come back (they retry
+// after 30 s), so a bad image cannot take the building down at once.
+const firmwareUpdate = config.FirmwareUpdate === true;
+// One board at a time, and the next only once the previous one is back from its
+// update; at most two offers per board per server run (see UpdateGate).
+const updates = new UpdateGate({ enabled: firmwareUpdate, maxAttempts: 2, log: (level, msg) => logger[level](msg) });
+logger.info(`Firmware updates over the air are ${firmwareUpdate ? 'ON for every board, one at a time' : 'off (ctl <name> update allows one board)'}`);
+
+function offerUpdate(serialId, info) {
+    updates.back(serialId, info, canonicalFirmware);   // a board back on old firmware frees the slot (and is logged)
+    if (!updates.offer(serialId, info)) return null;
+    const bundle = firmwareBundle(picoSourceDir);
+    if (!bundle) {
+        updates.cancel(serialId);
+        logger.error(`firmware update: the firmware in ${picoSourceDir} is incomplete; nothing sent`);
+        return null;
+    }
+    return bundle;
+}
+
+// Review of #36: a failed update frees the slot at once; an installed one
+// holds it until the board is back (UpdateGate.back()).
+function updateFinished(serialId, ok, detail) {
+    updates.finished(serialId, ok, detail);
+}
+
+// `ctl <name> update`: let this one board be updated, and make it reconnect
+// so that happens now rather than at its next reconnect.
+function requestUpdate(name) {
+    loadPicoMappingFromFile();
+    const serialId = Object.keys(serialIdToPicoName).find((id) => String(serialIdToPicoName[id]) === name);
+    if (!serialId) return { ok: false, error: `${name} is not a known board` };
+    const device = picoDevices[name];
+    const session = device && device.session;
+    if (session && session.registered && session.info.hash === canonicalFirmware) {
+        return { ok: false, error: `${name} already runs the firmware this Pi deploys (hash ${canonicalFirmware})` };
+    }
+    updates.allow(serialId);
+    if (session && session.registered) {
+        session.close();
+        return { ok: true, result: { update: 'starting', note: `${name} is reconnecting and will be updated before it is served again` } };
+    }
+    return { ok: true, result: { update: 'armed', note: `${name} is not connected; it will be updated the next time it connects` } };
+}
 
 // Keep each board's last known firmware across a restart, but nothing is
 // connected to a server that has only just started.
@@ -255,6 +305,7 @@ if (config.ControlSocket) {
         socketPath: config.ControlSocket,
         sessionFor: (name) => (picoDevices[name] && picoDevices[name].session) || null,
         names: () => Object.keys(picoDevices).filter((name) => picoDevices[name].session && picoDevices[name].session.registered),
+        requestUpdate,
         log: (level, msg) => logger[level](msg),
     });
     control.start();
@@ -279,12 +330,16 @@ function onPicoSocket(socket) {
         close: () => socket.end(),
         log: (level, msg) => logger[level](msg),
         secretFor: (serialId) => secrets.get(serialId),
+        offerUpdate,
+        updateFinished,
         // Only called once the board has authenticated, so an unknown or
         // impersonated serial id never gets a pty or a line in the serial map.
         register: (serialId, info) => {
             picoName = handlePicoConnection(serialId, socket);
             picoDevices[picoName].session = session;
             picoDevices[picoName].firmware = info;   // { fw, hash } for status/logs
+            const updatedFrom = updates.back(serialId, info, canonicalFirmware);
+            if (updatedFrom) logger.info(`firmware update complete: ${picoName} was hash ${updatedFrom}, now runs ${info.fw} (hash ${info.hash})`);
             state.connected(picoName, { serial: serialId, fw: info && info.fw, hash: info && info.hash, protocol: session.protocol, peer });
             return picoName;
         },
@@ -293,18 +348,24 @@ function onPicoSocket(socket) {
 
     session = new PicoSession(hooks, { firmwareHash: canonicalFirmware, firmwareMismatch });
 
-    // A connection that does not finish the handshake is not left open.
-    const handshakeTimer = setTimeout(() => {
-        if (!session.registered && !socket.destroyed) {
-            logger.warn(`${peer} did not authenticate within ${HANDSHAKE_TIMEOUT_MS / 1000} s; closing`);
+    // A connection that does not finish the handshake is not left open; one
+    // receiving a firmware update gets as long as the update takes.
+    const cancelHandshakeTimer = guardHandshake({
+        timeoutMs: HANDSHAKE_TIMEOUT_MS,
+        isDone: () => session.registered || socket.destroyed,
+        isUpdating: () => Boolean(session.updating),
+        onExpired: () => {
+            // A session we ended ourselves (after an update, or a refusal) only
+            // waits for a board that restarted without closing its side.
+            if (!session.closed) logger.warn(`${peer} did not authenticate within ${HANDSHAKE_TIMEOUT_MS / 1000} s; closing`);
             socket.destroy();
-        }
-    }, HANDSHAKE_TIMEOUT_MS);
+        },
+    });
 
     socket.on('data', (data) => session.receive(data));
 
     socket.on('close', () => {
-        clearTimeout(handshakeTimer);
+        cancelHandshakeTimer();
         session.connectionLost();
         if (picoName) {
             logger.warn(`${picoName} socket close event triggered; ignored this event`);

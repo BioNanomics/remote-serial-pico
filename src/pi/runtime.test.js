@@ -157,3 +157,162 @@ test('SecretStore with no readable file knows no board, and says why', () => {
     assert.strictEqual(store.get('e6614103e71d2c2f'), null);
     assert.ok(seen);
 });
+
+// --- Phase F: what an update sends --------------------------------------------------
+
+test('firmwareBundle carries every hashed file with its sha256, and never boot.py', () => {
+    const real = path.join(__dirname, '..', 'pico');
+    const bundle = R.firmwareBundle(real);
+    assert.strictEqual(bundle.hash, R.firmwareHash(real), 'the board will report exactly this after installing it');
+    assert.strictEqual(bundle.files[0].name, 'firmware.json');
+    const manifest = JSON.parse(fs.readFileSync(path.join(real, 'firmware.json'), 'utf8'));
+    assert.deepStrictEqual(bundle.files.map(f => f.name), ['firmware.json', ...manifest.files]);
+    assert.deepStrictEqual(manifest.usb_only, ['boot.py']);
+    assert.ok(!bundle.files.some(f => f.name === 'boot.py' || f.name === 'config.json'), 'the recovery path and the secrets are never sent');
+    for (const f of bundle.files) {
+        assert.strictEqual(f.sha256, require('node:crypto').createHash('sha256').update(f.data).digest('hex'));
+        assert.ok(f.data.length > 0 && f.data.length < 128 * 1024, `${f.name} fits the board's per-file limit`);
+    }
+    assert.strictEqual(R.firmwareBundle(path.join(os.tmpdir(), 'no-such-firmware')), null);
+});
+
+test('UpdateGate: one board at a time, and the next only once the updated one is back on the new firmware', () => {
+    const log = [];
+    const g = new R.UpdateGate({ enabled: true, log: (level, msg) => log.push(`${level}: ${msg}`) });
+    const old = { hash: 'aaaa' }, NEW = 'bbbb';
+    assert.strictEqual(g.offer('A', old), true);
+    assert.strictEqual(g.offer('B', old), false, 'B waits while A is being updated');
+    g.finished('A', true, { from: 'aaaa', to: NEW });
+    assert.strictEqual(g.offer('B', old), false, 'review of #36: B still waits while A restarts on the new firmware');
+    assert.ok(log.some(l => /B needs one, but A has not come back from its update yet/.test(l)), log.join('\n'));
+    assert.strictEqual(g.back('A', { hash: NEW }, NEW), 'aaaa', 'A is back on the new firmware: the update completed');
+    assert.strictEqual(g.offer('B', old), true, 'now B may go');
+});
+
+test('UpdateGate: a board that comes back on its old firmware (rolled back) is logged and frees the slot', () => {
+    const log = [];
+    const g = new R.UpdateGate({ enabled: true, log: (level, msg) => log.push(`${level}: ${msg}`) });
+    g.offer('A', { hash: 'aaaa' });
+    g.finished('A', true, { from: 'aaaa', to: 'bbbb' });
+    assert.strictEqual(g.back('A', { hash: 'aaaa' }, 'bbbb'), null, 'not a completed update');
+    assert.ok(log.some(l => /^error: .*A came back on hash aaaa, not the new firmware \(bbbb\); boot.py most likely rolled it back/.test(l)), log.join('\n'));
+    assert.strictEqual(g.offer('B', { hash: 'aaaa' }), true, 'the slot is free again');
+});
+
+test('UpdateGate: a board that never comes back keeps the others waiting; a failed update frees the slot at once', () => {
+    const g = new R.UpdateGate({ enabled: true });
+    g.offer('A', { hash: 'aaaa' });
+    g.finished('A', true, { from: 'aaaa', to: 'bbbb' });
+    for (let i = 0; i < 3; i++) assert.strictEqual(g.offer('B', { hash: 'aaaa' }), false, 'A never returned: updates stay paused');
+    const h = new R.UpdateGate({ enabled: true });
+    h.offer('A', { hash: 'aaaa' });
+    h.finished('A', false, 'rejected');
+    assert.strictEqual(h.offer('B', { hash: 'aaaa' }), true, 'a rejected update does not hold the others up');
+});
+
+test('UpdateGate: at most maxAttempts offers per board; an operator allows one board once; cancel undoes an offer', () => {
+    const g = new R.UpdateGate({ enabled: true, maxAttempts: 2 });
+    for (let i = 0; i < 2; i++) { assert.strictEqual(g.offer('A', { hash: 'aaaa' }), true); g.finished('A', false, 'nope'); }
+    assert.strictEqual(g.offer('A', { hash: 'aaaa' }), false, 'no update loops');
+    g.back('A', { hash: 'bbbb' }, 'bbbb');
+    assert.strictEqual(g.offer('A', { hash: 'aaaa' }), true, 'a board seen on the current firmware starts counting again');
+
+    const off = new R.UpdateGate({ enabled: false });
+    assert.strictEqual(off.offer('A', { hash: 'aaaa' }), false, 'updates are off by default');
+    off.allow('A');
+    assert.strictEqual(off.offer('B', { hash: 'aaaa' }), false, 'only the board that was allowed');
+    assert.strictEqual(off.offer('A', { hash: 'aaaa' }), true);
+    off.finished('A', false, 'nope');
+    assert.strictEqual(off.offer('A', { hash: 'aaaa' }), false, 'allowed once, not forever');
+
+    const c = new R.UpdateGate({ enabled: true, maxAttempts: 1 });
+    assert.strictEqual(c.offer('A', { hash: 'aaaa' }), true);
+    c.cancel('A');
+    assert.strictEqual(c.offer('A', { hash: 'aaaa' }), true, 'a cancelled offer neither holds the slot nor uses up an attempt');
+});
+
+test('UpdateGate: a board whose "installed" reply was lost but which is back on the new firmware is reported as complete', () => {
+    const log = [];
+    const g = new R.UpdateGate({ enabled: true, log: (level, msg) => log.push(`${level}: ${msg}`) });
+    assert.strictEqual(g.offer('A', { hash: 'aaaa' }), true);
+    // no finished(): the reply never arrived
+    assert.strictEqual(g.back('A', { hash: 'bbbb' }, 'bbbb'), 'aaaa', 'it runs the new firmware, so the update completed');
+    assert.strictEqual(g.offer('B', { hash: 'aaaa' }), true, 'and the slot is free');
+    assert.ok(!log.some(l => /^error/.test(l)), log.join('\n'));
+
+    // Back on the old firmware with no reply: the transfer never finished. Not a rollback, no error, slot freed.
+    const h = new R.UpdateGate({ enabled: true, log: (level, msg) => log.push(`${level}: ${msg}`) });
+    h.offer('A', { hash: 'aaaa' });
+    assert.strictEqual(h.back('A', { hash: 'aaaa' }, 'bbbb'), null);
+    assert.ok(!log.some(l => /rolled it back/.test(l)), 'not reported as a rollback');
+    assert.strictEqual(h.offer('B', { hash: 'aaaa' }), true);
+});
+
+// --- the handshake deadline ---------------------------------------------------
+
+function fakeTimers() {
+    const t = { now: 0, pending: [] };
+    t.set = (fn, ms) => { const h = { at: t.now + ms, fn }; t.pending.push(h); return h; };
+    t.clear = (h) => { t.pending = t.pending.filter(x => x !== h); };
+    t.advance = (ms) => {
+        const end = t.now + ms;
+        for (;;) {
+            t.pending.sort((a, b) => a.at - b.at);
+            const next = t.pending[0];
+            if (!next || next.at > end) break;
+            t.pending.shift();
+            t.now = next.at;
+            next.fn();
+        }
+        t.now = end;
+    };
+    return t;
+}
+
+function guard(t, state, expired) {
+    return R.guardHandshake({
+        timeoutMs: 10000, isDone: () => state.registered, isUpdating: () => state.updating,
+        onExpired: () => expired.push(t.now), setTimer: t.set, clearTimer: t.clear,
+    });
+}
+
+test('guardHandshake: a connection that never registers is closed after the timeout', () => {
+    const t = fakeTimers(), expired = [];
+    guard(t, { registered: false, updating: false }, expired);
+    t.advance(9999);
+    assert.deepEqual(expired, []);
+    t.advance(1);
+    assert.deepEqual(expired, [10000]);
+});
+
+test('guardHandshake: a connection that registers in time is left alone', () => {
+    const t = fakeTimers(), expired = [], state = { registered: false, updating: false };
+    guard(t, state, expired);
+    t.advance(3000);
+    state.registered = true;
+    t.advance(60000);
+    assert.deepEqual(expired, []);
+});
+
+test('guardHandshake: a firmware update longer than the timeout is not cut off (bench, 2026-12-09)', () => {
+    // 104 KB took 13 s on the office WiFi; the Pi closed the socket at 10 s.
+    const t = fakeTimers(), expired = [], state = { registered: false, updating: false };
+    guard(t, state, expired);
+    t.advance(1000);
+    state.updating = true;          // update starts 1 s in
+    t.advance(13000);               // and is still running at 14 s
+    assert.deepEqual(expired, [], 'not closed during the update');
+    state.updating = false;         // verified; the board restarts, or registers on its old firmware
+    t.advance(16000);
+    assert.deepEqual(expired, [20000], 'the deadline still applies once the update is over (next check)');
+});
+
+test('guardHandshake: cancelling stops the timer', () => {
+    const t = fakeTimers(), expired = [];
+    const cancel = guard(t, { registered: false, updating: false }, expired);
+    cancel();
+    cancel();                       // twice is fine
+    t.advance(60000);
+    assert.deepEqual(expired, []);
+    assert.equal(t.pending.length, 0);
+});

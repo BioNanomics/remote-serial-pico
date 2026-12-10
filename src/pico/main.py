@@ -9,6 +9,7 @@ import machine
 from machine import UART, Pin, WDT
 import auth
 import control
+import update
 from net_util import (safe_decode, send_all, firmware_hash, Backoff,
                       HeartbeatMonitor, PicoLink, RegistrationRefused)
 
@@ -108,10 +109,29 @@ def sleep_fed(seconds):
     """
     while seconds > 0:
         wdt.feed()
+        check_trial()
         step = min(seconds, 1)
         time.sleep(step)
         seconds -= step
     wdt.feed()
+
+# New firmware stays on trial until it registers with the Pi (update.confirm()).
+# boot.py rolls it back after MAX_BOOTS starts that did not get that far, but it
+# only sees starts: firmware that runs and never registers would stay on trial
+# forever. So a start that has not registered within TRIAL_REGISTER_S ends in a
+# restart, which boot.py counts (review of #36). It is checked at every new
+# connection and in every wait (sleep_fed), so it also fires while the Pi is
+# unreachable. The trade-off: three of these, about 15 minutes, also roll back a
+# good board if the Pi is down that long right after an update; the Pi offers
+# the update again when it returns.
+TRIAL_REGISTER_S = config.get('TRIAL_REGISTER_S', 300)
+ON_TRIAL = update.on_trial()    # read once: only a reset can start a new trial
+
+def check_trial():
+    if ON_TRIAL and time.time() - BOOT_TIME > TRIAL_REGISTER_S:
+        print(f"[OTA] New firmware has not registered in {TRIAL_REGISTER_S} s; restarting")
+        time.sleep(0.5)   # let the message leave the UART
+        machine.reset()
 
 def blink_led():
     led.off()
@@ -259,6 +279,28 @@ class Board:
 board = Board()
 controller = control.ControlHandler(board, UART_SETTINGS)
 
+# Firmware updates (issue #19 Phase F). The Pi offers one only at
+# registration, before any serial data is relayed; update.py stages and
+# verifies it, and boot.py restores the previous firmware if the new one never
+# registers. Anything half-received by an earlier attempt is thrown away here.
+UPDATE_TIMEOUT = 90       # seconds the whole transfer may take
+update.cleanup_staged()
+receiver = None           # update.Receiver while an update is being received
+update_refused = False    # this connection's update was turned down; ignore the rest of it
+
+def update_failed(sock, reason):
+    """Refuse the update, keep running what we have, and say why."""
+    global receiver, update_refused
+    if receiver is not None:
+        receiver.abort()
+        receiver = None
+    # The Pi sends the whole update without waiting, so more files are already
+    # on their way. They belong to the update just refused: without this they
+    # would start a second, partial one and leave its files behind.
+    update_refused = True
+    print(f"[OTA] Update rejected: {reason}. Still running {FIRMWARE_VERSION} ({FIRMWARE_HASH})")
+    tcp_send(sock, link.update_result(False, reason))
+
 def tcp_send(sock, data):
     """Send all of data. Fed first, so a full SOCKET_TIMEOUT stall in here can
     never combine with another wait in the same pass to outlast the watchdog."""
@@ -283,6 +325,7 @@ def uart_write_all(data):
 
 def handle_server_event(sock, heartbeat, kind, value):
     """Act on one event from PicoLink.receive(). Only 'data' touches the UART."""
+    global receiver, register_deadline, update_refused, ON_TRIAL
     if kind == 'data':
         uart_write_all(value)
         stats['uart_tx_bytes'] += len(value)
@@ -304,7 +347,50 @@ def handle_server_event(sock, heartbeat, kind, value):
         print("[TCP] Heartbeat response: PONG")
     elif kind == 'send':
         tcp_send(sock, value)
+    elif kind in ('update_offer', 'update_chunk') and update_refused:
+        pass                      # the tail of an update already turned down
+    elif kind == 'update_offer':
+        register_deadline = time.time() + UPDATE_TIMEOUT
+        try:
+            if value.get('commit'):
+                if receiver is None:
+                    raise update.UpdateError('commit with nothing staged')
+                new_hash = receiver.commit(value, lambda suffix: firmware_hash(suffix=suffix))
+                # Verified, every file. Only now does anything get replaced.
+                tcp_send(sock, link.update_result(True, 'verified; restarting', new_hash))
+                print(f"[OTA] Update verified: {FIRMWARE_HASH} -> {new_hash}. Installing and restarting")
+                try:
+                    receiver.apply()
+                finally:
+                    # Once a swap has begun, always restart: the marker and
+                    # boot.py take it from here, even if it failed half way.
+                    time.sleep(0.3)   # let the reply leave the socket
+                    machine.reset()
+            else:
+                if receiver is None:
+                    print(f"[OTA] The Pi is offering new firmware (running {FIRMWARE_VERSION}, {FIRMWARE_HASH})")
+                    receiver = update.Receiver()
+                receiver.offer(value)
+        except update.UpdateError as e:
+            update_failed(sock, str(e))
+        except OSError as e:
+            update_failed(sock, f'could not store the update: {e}')
+    elif kind == 'update_chunk':
+        try:
+            if receiver is None:
+                raise update.UpdateError('chunk with no update on offer')
+            receiver.chunk(value)
+        except update.UpdateError as e:
+            update_failed(sock, str(e))
+        except OSError as e:
+            update_failed(sock, f'could not store the update: {e}')
     elif kind == 'registered':
+        if receiver is not None:  # registered without finishing an update: drop what was staged
+            receiver.abort()
+            receiver = None
+        if update.confirm():
+            print("[OTA] New firmware confirmed: it registered with the Pi")
+        ON_TRIAL = False
         print(f"[TCP] Registered as '{value}' (fw {FIRMWARE_VERSION}, hash {FIRMWARE_HASH}); the Pi proved it holds our key")
     elif kind == 'refused':
         raise RegistrationRefused(f'registration refused: {value}')
@@ -329,6 +415,11 @@ while True:
     link = PicoLink(PICO_ID, FIRMWARE_VERSION, FIRMWARE_HASH, DEVICE_KEY)
     stats['connections'] += 1
     identify_tick = 0
+    if receiver is not None:        # an update cut off by a lost connection
+        receiver.abort()
+        receiver = None
+    update_refused = False
+    check_trial()
     heartbeat = HeartbeatMonitor(HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT,
                                  HEARTBEAT_MAX_MISSES, now=time.time())
     extra_delay = 0

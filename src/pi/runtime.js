@@ -149,6 +149,24 @@ function firmwareFiles(picoDir, fsx = fs) {
     return ['firmware.json', ...JSON.parse(fsx.readFileSync(path.join(picoDir, 'firmware.json'), 'utf8')).files];
 }
 
+// Everything a board needs to become the firmware in `picoDir`: each file's
+// bytes and SHA-256, plus the hash the board will report afterwards. This is
+// what a firmware update sends (Phase F). boot.py is not in it: the manifest
+// lists it under "usb_only", because the recovery path is never replaced over
+// the air. Null if the firmware on disk is incomplete.
+function firmwareBundle(picoDir, fsx = fs) {
+    try {
+        const files = firmwareFiles(picoDir, fsx).map((name) => {
+            const data = fsx.readFileSync(path.join(picoDir, name));
+            return { name, data, sha256: crypto.createHash('sha256').update(data).digest('hex') };
+        });
+        const hash = firmwareHash(picoDir, fsx);
+        return hash ? { hash, files } : null;
+    } catch {
+        return null;
+    }
+}
+
 // The key store: one `<16 hex serial id>: <64 hex key>` per line, written by
 // the deployer. Parsed by hand, not as YAML: an all-digit serial id would
 // come back from a YAML parser as a number. Lines that are not exactly a
@@ -198,7 +216,115 @@ function sharePtyWithGroup(ptsName, fsx = fs, ids = { uid: process.getuid(), gid
     fsx.chmodSync(ptsName, 0o660);
 }
 
+// Which board may be sent a firmware update over the air, and when (issue #19
+// Phase F). One board at a time, and the next one only once the previous one
+// has come back from its update: on the new firmware (done), or on its old one
+// (boot.py rolled it back, logged as an error). A board that never comes back
+// keeps the others waiting, which is the safe way for a bad image to fail
+// (review of #36). Each board is offered an update at most maxAttempts times
+// per server run, so one that keeps reporting the old hash cannot loop.
+class UpdateGate {
+    constructor({ enabled = false, maxAttempts = 2, log = () => {} } = {}) {
+        this.enabled = enabled;          // FirmwareUpdate: true
+        this.maxAttempts = maxAttempts;
+        this.log = log;
+        this.inProgress = null;          // serial id sent an update and not yet back
+        this.attempts = new Map();       // serial id -> times offered this run
+        this.once = new Set();           // serial ids an operator allowed (ctl update)
+        this.installed = new Map();      // serial id -> hash it ran before an accepted update
+        this.offeredFrom = new Map();    // serial id -> hash it ran when it was sent the update
+    }
+
+    // `ctl <name> update`: let this board be updated once, whatever `enabled` says.
+    allow(serialId) {
+        this.once.add(serialId);
+        this.attempts.delete(serialId);
+    }
+
+    // `serialId` has authenticated and runs `info.hash`; `current` is the hash
+    // of the firmware this Pi deploys. Call this before anything else for every
+    // authenticated board. Returns the hash it ran before an update that has
+    // now completed, or null.
+    back(serialId, info, current) {
+        let completedFrom = null;
+        if (this.installed.has(serialId)) {
+            const from = this.installed.get(serialId);
+            if (info.hash === current) completedFrom = from;
+            else this.log('error', `firmware update: ${serialId} came back on hash ${info.hash}, not the new firmware (${current}); boot.py most likely rolled it back`);
+        } else if (this.inProgress === serialId && this.offeredFrom.has(serialId) && info.hash === current) {
+            // Its "installed, restarting" reply never arrived (seen on the bench
+            // when the Pi's WiFi renewed its address mid-update), but it is back
+            // on the new firmware: the update completed.
+            completedFrom = this.offeredFrom.get(serialId);
+        }
+        this.installed.delete(serialId);
+        this.offeredFrom.delete(serialId);
+        if (this.inProgress === serialId) this.inProgress = null;
+        if (info.hash === current) this.attempts.delete(serialId);
+        return completedFrom;
+    }
+
+    // An authenticated board runs other firmware: may it be sent the update now?
+    offer(serialId, info) {
+        if (!this.enabled && !this.once.has(serialId)) return false;
+        if (this.inProgress) {
+            const why = this.installed.has(this.inProgress) ? 'has not come back from its update yet' : 'is being updated';
+            this.log('info', `firmware update: ${serialId} needs one, but ${this.inProgress} ${why}; one board at a time`);
+            return false;
+        }
+        const attempts = this.attempts.get(serialId) || 0;
+        if (attempts >= this.maxAttempts) {
+            this.log('error', `firmware update: ${serialId} was sent the update ${attempts} times and still reports hash ${info.hash}; not trying again until the server restarts`);
+            return false;
+        }
+        this.attempts.set(serialId, attempts + 1);
+        this.once.delete(serialId);
+        this.inProgress = serialId;
+        this.offeredFrom.set(serialId, info.hash);
+        return true;
+    }
+
+    // The offer could not be made after all (no firmware to send): undo it.
+    cancel(serialId) {
+        if (this.inProgress !== serialId) return;
+        this.inProgress = null;
+        this.offeredFrom.delete(serialId);
+        this.attempts.set(serialId, Math.max(0, (this.attempts.get(serialId) || 1) - 1));
+    }
+
+    // The board answered the update. A rejected or failed update frees the slot
+    // at once; an installed one keeps it until the board is back (see back()).
+    finished(serialId, ok, detail) {
+        if (!ok) {
+            if (this.inProgress === serialId) this.inProgress = null;
+            this.offeredFrom.delete(serialId);
+            return;
+        }
+        this.installed.set(serialId, detail.from);
+        this.log('info', `firmware update: ${serialId} is restarting on the new firmware; other boards wait until it is back`);
+    }
+}
+
+// A Pico connection must authenticate and register within timeoutMs, or it
+// is closed. A firmware update runs between the two (Phase F), and a large one
+// on a slow network takes longer than that: the 10 s limit cut off a 104 KB
+// update after 10 of its 13 s on the bench (2026-12-09, found testing #41).
+// So while an update is in flight the deadline moves on; the update has its
+// own limit (session.js, UPDATE_TIMEOUT_MS). Returns a function that cancels.
+function guardHandshake({ timeoutMs, isDone, isUpdating, onExpired, setTimer = setTimeout, clearTimer = clearTimeout }) {
+    let timer = null;
+    const check = () => {
+        timer = null;
+        if (isDone()) return;              // registered, or already closed
+        if (isUpdating()) { timer = setTimer(check, timeoutMs); return; }
+        onExpired();
+    };
+    timer = setTimer(check, timeoutMs);
+    return () => { if (timer) clearTimer(timer); timer = null; };
+}
+
 module.exports = {
     CONFIG_ENV, configPathFrom, isIPv4, ipv4Of, resolveBindAddress, networkOf, detectBindInterface,
-    StateFile, readState, clean, sharePtyWithGroup, firmwareHash, firmwareFiles, parseSecrets, SecretStore
+    StateFile, readState, clean, sharePtyWithGroup, firmwareHash, firmwareFiles, firmwareBundle, parseSecrets, SecretStore,
+    UpdateGate, guardHandshake
 };
