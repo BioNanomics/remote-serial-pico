@@ -5,7 +5,7 @@ const yaml = require('js-yaml');
 const path = require('path');
 const { PicoSession } = require('./session.js');
 const { ControlServer } = require('./control.js');
-const { configPathFrom, resolveBindAddress, StateFile, readState, sharePtyWithGroup, firmwareHash, firmwareBundle, SecretStore, UpdateGate } = require('./runtime.js');
+const { configPathFrom, resolveBindAddress, StateFile, readState, sharePtyWithGroup, firmwareHash, firmwareBundle, SecretStore, UpdateGate, guardHandshake } = require('./runtime.js');
 
 const { createLogger, format, transports } = require('winston');
 const { combine, timestamp, printf } = format;
@@ -348,18 +348,24 @@ function onPicoSocket(socket) {
 
     session = new PicoSession(hooks, { firmwareHash: canonicalFirmware, firmwareMismatch });
 
-    // A connection that does not finish the handshake is not left open.
-    const handshakeTimer = setTimeout(() => {
-        if (!session.registered && !socket.destroyed) {
-            logger.warn(`${peer} did not authenticate within ${HANDSHAKE_TIMEOUT_MS / 1000} s; closing`);
+    // A connection that does not finish the handshake is not left open; one
+    // receiving a firmware update gets as long as the update takes.
+    const cancelHandshakeTimer = guardHandshake({
+        timeoutMs: HANDSHAKE_TIMEOUT_MS,
+        isDone: () => session.registered || socket.destroyed,
+        isUpdating: () => Boolean(session.updating),
+        onExpired: () => {
+            // A session we ended ourselves (after an update, or a refusal) only
+            // waits for a board that restarted without closing its side.
+            if (!session.closed) logger.warn(`${peer} did not authenticate within ${HANDSHAKE_TIMEOUT_MS / 1000} s; closing`);
             socket.destroy();
-        }
-    }, HANDSHAKE_TIMEOUT_MS);
+        },
+    });
 
     socket.on('data', (data) => session.receive(data));
 
     socket.on('close', () => {
-        clearTimeout(handshakeTimer);
+        cancelHandshakeTimer();
         session.connectionLost();
         if (picoName) {
             logger.warn(`${picoName} socket close event triggered; ignored this event`);

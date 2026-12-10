@@ -247,3 +247,72 @@ test('UpdateGate: a board whose "installed" reply was lost but which is back on 
     assert.ok(!log.some(l => /rolled it back/.test(l)), 'not reported as a rollback');
     assert.strictEqual(h.offer('B', { hash: 'aaaa' }), true);
 });
+
+// --- the handshake deadline ---------------------------------------------------
+
+function fakeTimers() {
+    const t = { now: 0, pending: [] };
+    t.set = (fn, ms) => { const h = { at: t.now + ms, fn }; t.pending.push(h); return h; };
+    t.clear = (h) => { t.pending = t.pending.filter(x => x !== h); };
+    t.advance = (ms) => {
+        const end = t.now + ms;
+        for (;;) {
+            t.pending.sort((a, b) => a.at - b.at);
+            const next = t.pending[0];
+            if (!next || next.at > end) break;
+            t.pending.shift();
+            t.now = next.at;
+            next.fn();
+        }
+        t.now = end;
+    };
+    return t;
+}
+
+function guard(t, state, expired) {
+    return R.guardHandshake({
+        timeoutMs: 10000, isDone: () => state.registered, isUpdating: () => state.updating,
+        onExpired: () => expired.push(t.now), setTimer: t.set, clearTimer: t.clear,
+    });
+}
+
+test('guardHandshake: a connection that never registers is closed after the timeout', () => {
+    const t = fakeTimers(), expired = [];
+    guard(t, { registered: false, updating: false }, expired);
+    t.advance(9999);
+    assert.deepEqual(expired, []);
+    t.advance(1);
+    assert.deepEqual(expired, [10000]);
+});
+
+test('guardHandshake: a connection that registers in time is left alone', () => {
+    const t = fakeTimers(), expired = [], state = { registered: false, updating: false };
+    guard(t, state, expired);
+    t.advance(3000);
+    state.registered = true;
+    t.advance(60000);
+    assert.deepEqual(expired, []);
+});
+
+test('guardHandshake: a firmware update longer than the timeout is not cut off (bench, 2026-12-09)', () => {
+    // 104 KB took 13 s on the office WiFi; the Pi closed the socket at 10 s.
+    const t = fakeTimers(), expired = [], state = { registered: false, updating: false };
+    guard(t, state, expired);
+    t.advance(1000);
+    state.updating = true;          // update starts 1 s in
+    t.advance(13000);               // and is still running at 14 s
+    assert.deepEqual(expired, [], 'not closed during the update');
+    state.updating = false;         // verified; the board restarts, or registers on its old firmware
+    t.advance(16000);
+    assert.deepEqual(expired, [20000], 'the deadline still applies once the update is over (next check)');
+});
+
+test('guardHandshake: cancelling stops the timer', () => {
+    const t = fakeTimers(), expired = [];
+    const cancel = guard(t, { registered: false, updating: false }, expired);
+    cancel();
+    cancel();                       // twice is fine
+    t.advance(60000);
+    assert.deepEqual(expired, []);
+    assert.equal(t.pending.length, 0);
+});

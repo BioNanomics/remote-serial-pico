@@ -305,8 +305,26 @@ class UpdateGate {
     }
 }
 
+// A Pico connection must authenticate and register within timeoutMs, or it
+// is closed. A firmware update runs between the two (Phase F), and a large one
+// on a slow network takes longer than that: the 10 s limit cut off a 104 KB
+// update after 10 of its 13 s on the bench (2026-12-09, found testing #41).
+// So while an update is in flight the deadline moves on; the update has its
+// own limit (session.js, UPDATE_TIMEOUT_MS). Returns a function that cancels.
+function guardHandshake({ timeoutMs, isDone, isUpdating, onExpired, setTimer = setTimeout, clearTimer = clearTimeout }) {
+    let timer = null;
+    const check = () => {
+        timer = null;
+        if (isDone()) return;              // registered, or already closed
+        if (isUpdating()) { timer = setTimer(check, timeoutMs); return; }
+        onExpired();
+    };
+    timer = setTimer(check, timeoutMs);
+    return () => { if (timer) clearTimer(timer); timer = null; };
+}
+
 module.exports = {
     CONFIG_ENV, configPathFrom, isIPv4, ipv4Of, resolveBindAddress, networkOf, detectBindInterface,
     StateFile, readState, clean, sharePtyWithGroup, firmwareHash, firmwareFiles, firmwareBundle, parseSecrets, SecretStore,
-    UpdateGate
+    UpdateGate, guardHandshake
 };
