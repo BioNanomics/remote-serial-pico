@@ -88,6 +88,7 @@ async function bench(t, { env = {}, onConnection, boardKey = KEY, serverKey = KE
     });
     child.stderr.on('data', (chunk) => state.stdout.push(`stderr: ${chunk}`));
     child.on('exit', (code) => { state.exitCode = code; });
+    child.stdin.on('error', () => {});   // a board that has already reset: writing to it is not a test failure
 
     t.after(() => {
         try { child.stdin.write('EXIT\n'); } catch { /* already gone */ }   // ends a rebooted board too
@@ -266,6 +267,136 @@ test('a radio that refuses to join on first boot is retried, not fatal', { skip 
     assert.ok(b.seen(/Join attempt 1 failed: .*EPERM/));
     assert.ok(b.seen(/Join attempt 2 failed: .*EPERM/));
     assert.ok(!b.seen(/MACHINE-RESET/), 'two failures are below the hardware-reset threshold');
+});
+
+// --- setup mode (issue #41): the real main.py and portal.py, on a board that cannot reach its network ---
+
+const dgram = require('dgram');
+const http = require('http');
+
+async function freePort() {
+    const s = net.createServer();
+    await new Promise((r) => s.listen(0, '127.0.0.1', r));
+    const { port } = s.address();
+    await new Promise((r) => s.close(r));
+    return port;
+}
+
+// One HTTP request to the board's setup page. The simulated access point's
+// address is 127.0.0.1, so that is the Host the page answers to.
+function page(port, method, pathname, form) {
+    const body = form ? new URLSearchParams(form).toString() : '';
+    return new Promise((resolve, reject) => {
+        const req = http.request({ host: '127.0.0.1', port, method, path: pathname, headers: form
+            ? { 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': Buffer.byteLength(body) } : {} },
+        (res) => {
+            let text = '';
+            res.on('data', (c) => { text += c; });
+            res.on('end', () => resolve({ status: res.statusCode, location: res.headers.location, text }));
+        });
+        req.on('error', reject);
+        req.end(body);
+    });
+}
+
+async function setupBench(t, config, opts = {}) {
+    const httpPort = await freePort();
+    const dnsPort = await freePort();
+    const env = {
+        PICO_SIM_NETWORKS: JSON.stringify({ Office: 'office-pass', 'Café ☕ 5G': "p@ss w'rd&<>" }),  // 'sim', the Pi's network in config.json, is not there
+        PICO_SIM_CONFIG: JSON.stringify({ WIFI_ROUNDS_BEFORE_SETUP: 1, SETUP_HTTP_PORT: httpPort, SETUP_DNS_PORT: dnsPort,
+            SETUP_DONE_GRACE_S: 0.5, ...config }),
+    };
+    const b = await bench(t, { env, ...opts });
+    return { ...b, httpPort, dnsPort };
+}
+
+test('an open board that cannot reach its network starts a setup network, takes a new network from the page and goes back to work', { skip }, async (t) => {
+    const b = await setupBench(t, { SECURITY: 'open' });
+    await waitFor(() => b.seen(/SIM-AP up ssid=Pico-Setup-1d2c2f secured=False/), 'the setup network', 15000);
+
+    const home = await page(b.httpPort, 'GET', '/');
+    assert.strictEqual(home.status, 200);
+    assert.match(home.text, /<form method="post" action="\/connect">/);
+    assert.match(home.text, /e6614103e71d2c2f/, 'an open board shows its status');
+
+    // A phone's captive-portal check: every name resolves to the board...
+    const sock = dgram.createSocket('udp4');
+    t.after(() => sock.close());
+    const query = Buffer.from('abcd010000010000000000000763617074697665056170706c6503636f6d0000010001', 'hex');  // captive.apple.com A
+    const answer = await new Promise((resolve) => { sock.once('message', resolve); sock.send(query, b.dnsPort, '127.0.0.1'); });
+    assert.deepStrictEqual([...answer.subarray(-4)], [127, 0, 0, 1]);
+    // ...and its check page is sent to the setup page.
+    const probe = await new Promise((resolve, reject) => http.get({ host: '127.0.0.1', port: b.httpPort, path: '/hotspot-detect.html',
+        headers: { Host: 'captive.apple.com' } }, (res) => { res.resume(); resolve(res); }).on('error', reject));
+    assert.strictEqual(probe.statusCode, 302);
+
+    // A wrong password: told so, nothing saved, free to try again.
+    assert.strictEqual((await page(b.httpPort, 'POST', '/connect', { ssid: 'Office', password: 'not-it-at-all' })).status, 303);
+    for (let i = 0; !/wrong password/.test((await page(b.httpPort, 'GET', '/joining')).text); i++) {
+        if (i > 50) throw new Error('timed out waiting for the failure on the page');
+        await sleep(100);
+    }
+    assert.strictEqual(b.state.registrations.length, 0);
+
+    await page(b.httpPort, 'POST', '/connect', { ssid: 'Office', password: 'office-pass' });
+    await waitFor(() => b.seen(/SIM-AP down/), 'the setup network to close', 10000);
+    await waitFor(() => b.state.registrations.length === 1, 'registration over the new network', 10000);
+    const saved = JSON.parse(fs.readFileSync(path.join(boardDir(b), 'wifi.json'), 'utf8'));
+    assert.deepStrictEqual(saved.networks, [{ ssid: 'Office', password: 'office-pass' }]);
+    assert.strictEqual(saved.last, 'Office');
+    assert.ok(!b.state.stdout.some((l) => l.includes('office-pass') || l.includes('not-it-at-all')), 'no password in the log');
+});
+
+test('a network saved from the setup page is used after a power cycle without starting setup again', { skip }, async (t) => {
+    const b = await setupBench(t, { SECURITY: 'secure' }, { reboot: true });
+    await waitFor(() => b.seen(/SIM-AP up ssid=Pico-Setup-1d2c2f secured=True/), 'the setup network', 15000);
+    assert.match((await page(b.httpPort, 'GET', '/')).text, /Choose a setup passcode/, 'a secure board asks for a new passcode first');
+    await page(b.httpPort, 'POST', '/passcode', { passcode: 'our own code', again: 'our own code' });
+    await page(b.httpPort, 'POST', '/connect', { ssid: 'Café ☕ 5G', password: "p@ss w'rd&<>" });
+    await waitFor(() => b.state.registrations.length === 1, 'registration over the new network', 15000);
+
+    const answer = await b.state.session.control('reboot');
+    assert.strictEqual(answer.ok, true);
+    await waitFor(() => b.state.registrations.length === 2, 'registration after the restart', 20000);
+    assert.strictEqual(b.state.stdout.filter((l) => /SIM-AP up/.test(l)).length, 1, 'no second setup network');
+    assert.ok(b.seen(/Connecting to SSID: Café ☕ 5G/));
+    const firstTry = b.state.stdout.filter((l) => /Connecting to SSID/.test(l)).pop();
+    assert.match(firstTry, /Café/, 'the network that worked is tried first');
+});
+
+test('a board with the default level (high) never starts a setup network', { skip }, async (t) => {
+    const b = await setupBench(t, {});
+    await waitFor(() => b.seen(/Join attempt 3 failed/), 'three failed joins', 15000);
+    assert.ok(!b.seen(/SIM-AP|SETUP/), 'no setup network, whatever happens');
+});
+
+test('a setup network nobody uses ends in a restart, so the board tries its networks again', { skip }, async (t) => {
+    const b = await setupBench(t, { SECURITY: 'open', SETUP_TIMEOUT_S: 1 });
+    await waitFor(() => b.seen(/MACHINE-RESET/), 'the restart', 15000);
+    assert.ok(b.seen(/Nobody used the setup page for 1 s/));
+    assert.ok(b.seen(/SIM-AP down/), 'the setup network is shut down first');
+});
+
+test('setup mode requested over USB starts at once, but never on a high board', { skip }, async (t) => {
+    // request_setup() leaves setup.req on the board; the runner copies only
+    // firmware, so the request is planted through a source directory.
+    const src = fs.mkdtempSync(path.join(os.tmpdir(), 'pico-src-'));
+    t.after(() => fs.rmSync(src, { recursive: true, force: true }));
+    for (const name of fs.readdirSync(PICO_SRC)) if (/\.(py|json)$/.test(name)) fs.copyFileSync(path.join(PICO_SRC, name), path.join(src, name));
+    const manifest = JSON.parse(fs.readFileSync(path.join(src, 'firmware.json'), 'utf8'));
+    fs.writeFileSync(path.join(src, 'setup.req'), '1');
+    manifest.usb_only.push('setup.req');
+    fs.writeFileSync(path.join(src, 'firmware.json'), JSON.stringify(manifest));
+
+    const open = await setupBench(t, { SECURITY: 'open' }, { src });
+    await waitFor(() => open.seen(/Setup mode was requested over USB/), 'the request', 15000);
+    assert.ok(!open.seen(/Connecting to SSID/), 'straight to setup, no networks tried first');
+    await waitFor(() => open.seen(/SIM-AP up/), 'the setup network');
+
+    const high = await setupBench(t, {}, { src });
+    await waitFor(() => high.seen(/security level is high: no setup network/), 'the refusal', 15000);
+    assert.ok(!high.seen(/SIM-AP/));
 });
 
 // --- control channel (Phase E): the acceptance criteria, against the real main.py ---

@@ -69,3 +69,16 @@ FirmwareMismatch: refuse
 # board:  remote-serial-pico ctl <name> update.  Try one board that way before
 # turning this on.
 FirmwareUpdate: false
+# What a board does when none of its WiFi networks works (issue #41,
+# docs/setup-portal.md). Written into each board when it is plugged into this
+# Pi, so a change here reaches a board at its next USB deploy.
+#   high     keep trying; never offer a setup network (the default)
+#   secure   offer a setup network, Pico-Setup-<last 6 of its serial>, protected
+#            by PicoSetupPasscode; the setup page makes whoever uses it first
+#            choose a new passcode, which the board keeps
+#   open     offer an open setup network whose page also shows the board's status
+# One board can differ from the rest:  PicoSecurity.e6614103e75d242f: open
+PicoSecurity: high
+# The setup network's starting passcode for 'secure' boards, 8 to 63
+# characters. Unset, the firmware's default, pico-setup, is used.
+# PicoSetupPasscode: pico-setup

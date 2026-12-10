@@ -227,6 +227,37 @@ class TestConfigAndTransfer(unittest.TestCase):
         self.assertEqual(c['PICO_ID'], 'e661abcd')
         self.assertIn('WARNING', self._log())
 
+    def test_security_level_comes_from_config_yaml_with_per_board_overrides(self):
+        # Issue #41: the most secure level unless someone opts in.
+        self.assertEqual(D.security_settings({}, 'e661abcd'), {'SECURITY': 'high'})
+        self.assertEqual(D.security_settings({'PicoSecurity': 'open'}, 'e661abcd'), {'SECURITY': 'open'})
+        cfg = {'PicoSecurity': 'secure', 'PicoSecurity.e661abcd': 'open'}
+        self.assertEqual(D.security_settings(cfg, 'e661abcd'), {'SECURITY': 'open'})
+        self.assertEqual(D.security_settings(cfg, 'e6610000'), {'SECURITY': 'secure'})
+
+    def test_an_unknown_level_is_high_and_says_so(self):
+        for junk in ('HIGH', 'off', 3, True, ''):
+            self.assertEqual(D.security_settings({'PicoSecurity': junk}, 'e661abcd'), {'SECURITY': 'high'}, junk)
+        self.assertIn('WARNING: PicoSecurity', self._log())
+
+    def test_the_setup_passcode_goes_only_to_secure_boards_and_must_suit_wpa2(self):
+        self.assertEqual(D.security_settings({'PicoSecurity': 'secure', 'PicoSetupPasscode': 'office-setup'}, 'x'),
+                         {'SECURITY': 'secure', 'SETUP_PASSCODE': 'office-setup'})
+        self.assertEqual(D.security_settings({'PicoSecurity': 'open', 'PicoSetupPasscode': 'office-setup'}, 'x'),
+                         {'SECURITY': 'open'})
+        self.assertEqual(D.security_settings({'PicoSecurity': 'secure', 'PicoSetupPasscode': 'short'}, 'x'),
+                         {'SECURITY': 'secure'})
+        self.assertIn('PicoSetupPasscode must be 8 to 63', self._log())
+        self.assertNotIn('office-setup', self._log())
+
+    def test_the_level_is_written_into_the_board_and_logged(self):
+        D.update_config_json('e661abcd', self.cfg, 50000, run=fake_run({}), timeout=0,
+                             extra={'SECURITY': 'secure', 'SETUP_PASSCODE': 'office-setup'})
+        c = json.load(open(self.cfg))
+        self.assertEqual((c['SECURITY'], c['SETUP_PASSCODE']), ('secure', 'office-setup'))
+        self.assertIn('security=secure', self._log())
+        self.assertNotIn('office-setup', self._log())
+
     def test_main_refuses_to_guess_a_port_without_config(self):
         with mock.patch.object(D.subprocess, 'check_call') as cc:
             self.assertEqual(D.main(['/dev/ttyACM0', '2e8a', '0005', 'e661abcd']), 1)
