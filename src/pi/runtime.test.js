@@ -322,3 +322,61 @@ test('guardHandshake: cancelling stops the timer', () => {
     assert.deepEqual(expired, []);
     assert.equal(t.pending.length, 0);
 });
+
+test('makeTlsCertificate: the serial number is minimal DER whatever the random bytes are', (t) => {
+    const crypto = require('node:crypto');
+    // A first byte of 00 followed by one below 0x80 is "illegal padding" to
+    // OpenSSL (~1 install in 256 before); 0x80 and up would be negative.
+    for (const first of [0x00, 0x01, 0x3f, 0x7f, 0x80, 0xbf, 0xff]) {
+        const real = crypto.randomBytes;
+        t.mock.method(crypto, 'randomBytes', (n) => (n === 16 ? Buffer.alloc(16, first === 0x00 ? 0x05 : 0x00).fill(first, 0, 1) : real(n)));
+        const { certPem } = R.makeTlsCertificate();
+        crypto.randomBytes.mock.restore();
+        const x = new crypto.X509Certificate(certPem);   // throws on bad DER
+        assert.strictEqual(x.serialNumber.length, 32, `first random byte ${first.toString(16)}: 16 bytes, no padding`);
+        assert.ok(parseInt(x.serialNumber.slice(0, 2), 16) >= 0x40 && parseInt(x.serialNumber.slice(0, 2), 16) < 0x80, x.serialNumber);
+    }
+});
+
+test('PerKeyThrottle: once per interval per key, counting what it held back, and forgetting quiet keys', () => {
+    let now = 0;
+    const th = new R.PerKeyThrottle({ intervalMs: 1000, now: () => now });
+    assert.strictEqual(th.take('10.0.0.5'), 0, 'first failure is reported');
+    now = 1; assert.strictEqual(th.take('10.0.0.5'), null);
+    now = 2; assert.strictEqual(th.take('10.0.0.5'), null);
+    now = 3; assert.strictEqual(th.take('10.0.0.6'), 0, 'another address has its own allowance');
+    now = 1000; assert.strictEqual(th.take('10.0.0.5'), 2, 'next report says how many were held back');
+    now = 1001; assert.strictEqual(th.take('10.0.0.5'), null);
+    now = 5000; assert.strictEqual(th.take('10.0.0.7'), 0);
+    assert.deepStrictEqual([...th.seen.keys()], ['10.0.0.7'], 'addresses quiet for two intervals are dropped');
+    // A board retrying every 1.5 s for an hour, with a 5 minute interval: 12 lines, not 2,400.
+    const real = new R.PerKeyThrottle({ now: () => now });
+    let lines = 0;
+    for (now = 0; now < 3600 * 1000; now += 1500) if (real.take('10.0.0.9') !== null) lines++;
+    assert.strictEqual(lines, 12);
+});
+
+test('trackPeerAddresses: a client that rejects the certificate is still named by its address', async () => {
+    const tls = require('node:tls');
+    const mine = R.makeTlsCertificate(), other = R.makeTlsCertificate();
+    const server = tls.createServer({ cert: mine.certPem, key: mine.keyPem });
+    const peerAddress = R.trackPeerAddresses(server);
+    const named = [];
+    server.on('tlsClientError', (err, socket) => named.push(peerAddress(socket)));
+    await new Promise((res) => server.listen(0, '127.0.0.1', res));
+    try {
+        for (let i = 0; i < 5; i++) {
+            await new Promise((res) => {
+                // Pinned to another Pi's certificate: aborts the handshake, as a board does.
+                const c = tls.connect({ port: server.address().port, host: '127.0.0.1', ca: other.certPem, servername: 'remote-serial-pico' });
+                c.on('error', () => { c.destroy(); res(); });
+                c.on('secureConnect', () => { c.end(); res(); });
+            });
+        }
+        for (let i = 0; i < 50 && named.length < 5; i++) await new Promise((r) => setTimeout(r, 10));
+        assert.deepStrictEqual(named, Array(5).fill('127.0.0.1'));
+    } finally {
+        server.close();
+    }
+    assert.strictEqual(peerAddress(null), 'an unknown address');
+});

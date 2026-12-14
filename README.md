@@ -354,7 +354,7 @@ Start with `remote-serial-pico doctor`: it checks each of these and prints the f
 | Service is up but `status` says NOT listening | `BindAddress` names an interface with no IPv4 address yet; the server waits for it. Bring the interface up or change `BindAddress` |
 | `Permission denied` opening a port | You are not in the `rspico` group yet: log out and back in after the first install |
 | Nothing in `deployer.log` on plug-in | A board in BOOTSEL/mass-storage mode is not `2e8a:0005`; turn on auto-flash (Part 2, step 1) or flash MicroPython by hand |
-| Log says `refusing <peer>: no TLS (...)` | Something connected without TLS: a board on firmware from before encryption (Phase G), or not a board at all. Plug the board into this Pi once to update it |
+| Log says `TLS handshake failed with <address> (...)` | Something could not complete TLS with this Pi: a board on firmware from before encryption (Phase G), a board set up by another Pi (it trusts only that Pi's certificate), or not a board at all. Plug the board into this Pi once to update it. Logged at most once every 5 minutes per address |
 | Board log says `Connection failed: TLS: ... (is this the Pi this board was plugged into?)` | The server's certificate is not the one the board was given: it was plugged into another Pi, or `TlsCert` was replaced. Plug it into this Pi again |
 | Log says `refusing <id>: no device key on record` | The board was never plugged into this Pi (or its key was lost). Plug it in |
 | Log says `refusing <id>: it does not hold the device key` | The board's key and the Pi's differ, or something is impersonating the board. Plug the real board in to re-key it |

@@ -46,8 +46,9 @@ the Phase D keys still say which board is which.
 - **No fallback.** A board without `TLS_CERT` does not connect; it says so and
   waits for USB. The server accepts only TLS: a clear-text connection, which
   is what every board on firmware from before Phase G makes, is refused during
-  the TLS handshake (`refusing <peer>: no TLS`) and gets no frame. The TLS
-  handshake must complete within the same 10 s as the login.
+  the TLS handshake (`TLS handshake failed with <address>`, logged at most
+  once every 5 minutes per address) and gets no frame. The TLS
+  handshake has its own 10 s, and the login then has another 10 s.
 - **The board does not present a certificate.** Its identity is still its
   device key, proved in the handshake below.
 

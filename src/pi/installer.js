@@ -657,11 +657,29 @@ function stepTls(ctx) {
     }
     let fixed = false;
     for (const [file, mode] of [[key, 0o600], [cert, 0o644]]) {
-        const st = ctx.fsx.statSync(file);
-        if ((st.mode & 0o777) !== mode) { ctx.fsx.chmodSync(file, mode); fixed = true; }
+        // This runs as root in a folder the service user owns, so that user
+        // could swap in a link to /etc/shadow and have it chmodded and handed
+        // over. lstat, chmod through a descriptor opened with O_NOFOLLOW, and
+        // chown -h: a link swapped in after the lstat is refused or changed
+        // itself, never what it points to.
+        const st = ctx.fsx.lstatSync(file);
+        if (!st.isFile()) return { result: 'failed', detail: `${file} is not a regular file; not touching it as root` };
+        if ((st.mode & 0o777) !== mode) {
+            let fd;
+            try {
+                fd = ctx.fsx.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+                if (!ctx.fsx.fstatSync(fd).isFile()) throw new Error('not a regular file');
+                ctx.fsx.fchmodSync(fd, mode);
+            } catch (e) {
+                return { result: 'failed', detail: `${file} changed while being fixed (${e.code || e.message}); not touching it as root` };
+            } finally {
+                if (fd !== undefined) ctx.fsx.closeSync(fd);
+            }
+            fixed = true;
+        }
         if (want && (st.uid !== want.uid || st.gid !== want.gid)) {
             const group = ctx.run('id', ['-gn', svc]).stdout || svc;
-            const r = ctx.run('chown', [`${svc}:${group}`, file]);
+            const r = ctx.run('chown', ['-h', `${svc}:${group}`, file]);
             if (r.status !== 0) return { result: 'failed', detail: `chown ${file}: ${lastLine(r.stderr)}` };
             fixed = true;
         }

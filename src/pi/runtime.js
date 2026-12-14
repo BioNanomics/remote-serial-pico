@@ -385,7 +385,7 @@ function makeTlsCertificate({ name = 'remote-serial-pico', notBefore = new Date(
     const ecdsaSha256 = derSeq(derOid('1.2.840.10045.4.3.2'));
     const dn = derSeq(der(0x31, derSeq(derOid('2.5.4.3'), der(0x0c, name))));
     const serial = crypto.randomBytes(16);
-    serial[0] &= 0x7f;                                   // a positive INTEGER
+    serial[0] = 0x40 | (serial[0] & 0x3f);               // positive, with no leading zero byte (minimal DER)
     const spki = publicKey.export({ type: 'spki', format: 'der' });
     const ski = crypto.createHash('sha1').update(spki).digest();
     const ext = (oid, critical, value) => derSeq(derOid(oid), ...(critical ? [der(0x01, Buffer.from([0xff]))] : []), der(0x04, value));
@@ -411,8 +411,41 @@ function makeTlsCertificate({ name = 'remote-serial-pico', notBefore = new Date(
     return { certPem: pem('CERTIFICATE', certDer), keyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }) };
 }
 
+// Lets something be said about each key (a peer's address) at most once per
+// interval, counting what it held back. take() returns null to stay quiet, or
+// how many were held back since the key was last reported. Keys not seen for
+// two intervals are forgotten, so the map stays as small as the set of peers
+// that are failing right now.
+class PerKeyThrottle {
+    constructor({ intervalMs = 5 * 60 * 1000, now = Date.now } = {}) {
+        this.intervalMs = intervalMs;
+        this.now = now;
+        this.seen = new Map();
+    }
+
+    take(key) {
+        const t = this.now();
+        for (const [k, e] of this.seen) if (t - e.at >= 2 * this.intervalMs) this.seen.delete(k);
+        const e = this.seen.get(key);
+        if (e && t - e.at < this.intervalMs) { e.held++; return null; }
+        this.seen.set(key, { at: t, held: 0 });
+        return e ? e.held : 0;
+    }
+}
+
+// The address of a peer whose TLS handshake failed. By the time a server's
+// tlsClientError fires the peer has usually gone and the TLS socket no longer
+// knows its address, so record it from the raw TCP socket as it arrives (the
+// TLS socket's _parent) and fall back to remoteAddress.
+function trackPeerAddresses(server) {
+    const seen = new WeakMap();
+    server.on('connection', (raw) => seen.set(raw, raw.remoteAddress));
+    return (socket) => (socket && ((socket._parent && seen.get(socket._parent)) || socket.remoteAddress)) || 'an unknown address';
+}
+
 module.exports = {
     CONFIG_ENV, configPathFrom, isIPv4, ipv4Of, resolveBindAddress, networkOf, detectBindInterface,
     StateFile, readState, clean, sharePtyWithGroup, makePtyRaw, firmwareHash, firmwareFiles, firmwareBundle,
-    parseSecrets, SecretStore, UpdateGate, guardHandshake, makeTlsCertificate
+    parseSecrets, SecretStore, UpdateGate, guardHandshake, makeTlsCertificate, PerKeyThrottle,
+    trackPeerAddresses
 };

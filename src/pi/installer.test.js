@@ -463,6 +463,34 @@ test('stepTls creates the Pi\'s certificate once, valid 2000-2099, key 0600, and
     assert.strictEqual(fs.readFileSync(conf.TlsCert, 'utf8'), before);
 });
 
+test('stepTls refuses a link swapped in for the key or certificate, and leaves its target alone', () => {
+    for (const which of ['TlsKey', 'TlsCert']) {
+        const d = tmp(); const ctx = ctxIn(d, { ids: () => ({ uid: ME.uid + 1, gid: ME.gid + 1 }) });
+        installedTree(ctx); I.stepConfig(ctx);
+        const conf = I.parseFlatYaml(fs.readFileSync(ctx.cfg.configPath, 'utf8'));
+        I.stepTls(ctx);
+        const victim = path.join(d, 'shadow');
+        fs.writeFileSync(victim, 'root:secret\n', { mode: 0o640 });
+        fs.unlinkSync(conf[which]);
+        fs.symlinkSync(victim, conf[which]);
+        ctx.run.calls.length = 0;
+        const r = I.stepTls(ctx);
+        assert.strictEqual(r.result, 'failed', which);
+        assert.match(r.detail, /not a regular file/);
+        assert.strictEqual(fs.statSync(victim).mode & 0o777, 0o640, `${which}: the link's target was not chmodded`);
+        assert.ok(!ctx.run.calls.some((c) => c.startsWith('chown') && c.endsWith(conf[which])), `${which}: the link was not chowned`);
+    }
+});
+
+test('stepTls chowns the pair with -h, so a link is never followed', () => {
+    const d = tmp(); const ctx = ctxIn(d, { ids: () => ({ uid: ME.uid + 1, gid: ME.gid + 1 }) });
+    installedTree(ctx); I.stepConfig(ctx);
+    const conf = I.parseFlatYaml(fs.readFileSync(ctx.cfg.configPath, 'utf8'));
+    I.stepTls(ctx);
+    assert.ok(ctx.run.calls.some((c) => c.startsWith('chown -h ') && c.endsWith(conf.TlsKey)), ctx.run.calls.join('\n'));
+    assert.ok(ctx.run.calls.some((c) => c.startsWith('chown -h ') && c.endsWith(conf.TlsCert)));
+});
+
 test('stepTls reports a half-present pair instead of overwriting the key', () => {
     const d = tmp(); const ctx = ctxIn(d);
     installedTree(ctx); I.stepConfig(ctx);

@@ -263,7 +263,7 @@ expect_ok "a clear-text board (firmware before Phase G) is refused: TLS only, no
 out=$(fake_pico --clear-text --id "$PICO_ID" --key "$PICO_KEY" 2>&1); code=$?
 echo "$out"
 expect_ok "even a provisioned board with the right key is refused in clear text" test $code -eq 0
-expect_ok "the clear-text refusal is logged with what to do" in_root grep -q "no TLS.*must be plugged into this Pi" "$RSP_ROOT/data/ptyserver.log"
+expect_ok "the clear-text refusal is logged with what to do" in_root grep -q "TLS handshake failed with.*must be plugged into this Pi" "$RSP_ROOT/data/ptyserver.log"
 expect_ok "the clear-text serial id got no port" sh -c "! docker exec '$NAME' test -e '$RSP_ROOT/ports/eeeeeeeeeeeeeeee'"
 expect_ok "refusals are logged" in_root grep -q "refusing $PICO_ID: it does not hold the device key" "$RSP_ROOT/data/ptyserver.log"
 if in_root grep -rqs -- "$PICO_KEY" "$RSP_ROOT/data/ptyserver.log" "$RSP_ROOT/log" /var/log 2>/dev/null \

@@ -6,7 +6,7 @@ const yaml = require('js-yaml');
 const path = require('path');
 const { PicoSession } = require('./session.js');
 const { ControlServer } = require('./control.js');
-const { configPathFrom, resolveBindAddress, StateFile, readState, sharePtyWithGroup, makePtyRaw, firmwareHash, firmwareBundle, SecretStore, UpdateGate, guardHandshake } = require('./runtime.js');
+const { configPathFrom, resolveBindAddress, StateFile, readState, sharePtyWithGroup, makePtyRaw, firmwareHash, firmwareBundle, SecretStore, UpdateGate, guardHandshake, PerKeyThrottle, trackPeerAddresses } = require('./runtime.js');
 
 const { createLogger, format, transports } = require('winston');
 const { combine, timestamp, printf } = format;
@@ -414,6 +414,10 @@ const BIND_RECHECK_MS = 15000;
 let server = null;
 let boundAddress = null;
 let warnedNoAddress = false;
+// A board that cannot do TLS with this Pi retries about every 1.5 s, which
+// would be ~2,400 log lines an hour into a log that is never rotated.
+const TLS_FAIL_LOG_MS = 5 * 60 * 1000;
+const tlsFailLog = new PerKeyThrottle({ intervalMs: TLS_FAIL_LOG_MS });
 
 function listenOnBindAddress() {
     const target = resolveBindAddress(config.BindAddress);
@@ -434,9 +438,15 @@ function listenOnBindAddress() {
         server.close();
     }
     const next = tls.createServer({ ...tlsOptions, handshakeTimeout: HANDSHAKE_TIMEOUT_MS }, onPicoSocket);
+    const peerAddress = trackPeerAddresses(next);
     next.on('tlsClientError', (err, socket) => {
-        const peer = socket && socket.remoteAddress ? `${socket.remoteAddress}:${socket.remotePort}` : 'a client';
-        logger.warn(`refusing ${peer}: no TLS (${err.code || err.message}). A board on firmware from before encryption must be plugged into this Pi`);
+        const address = peerAddress(socket);
+        const held = tlsFailLog.take(address);
+        if (held === null) return;
+        const more = held ? `; ${held} more from it since the last report` : '';
+        logger.warn(`TLS handshake failed with ${address} (${err.code || err.message})${more}. `
+            + 'A board on firmware from before encryption, or set up by another Pi, must be plugged into this Pi. '
+            + `Logged at most once every ${TLS_FAIL_LOG_MS / 60000} minutes per address`);
     });
     next.on('error', (err) => {
         logger.error(`Cannot listen on ${target.address}:${config.TCP_PORT}: ${err.message}`);

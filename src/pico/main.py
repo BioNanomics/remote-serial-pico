@@ -351,6 +351,7 @@ def tls_wrap(sock):
     the board is offline. Collect first: a handshake needs 35-45 KB at its
     peak (docs/phase-g-encryption.md)."""
     gc.collect()
+    wdt.feed()   # connect() may have used most of the watchdog window
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.verify_mode = ssl.CERT_REQUIRED
     ctx.load_verify_locations(cadata=TLS_CERT)

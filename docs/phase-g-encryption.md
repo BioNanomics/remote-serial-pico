@@ -150,8 +150,9 @@ they are). Decision for #19.
       `config.json` (`TLS_CERT`, base64 DER), over USB, next to the device key.
       No certificate on the Pi: nothing is deployed.
 - [x] **Server.** `PtyServer` listens with `tls.createServer` (TLS 1.2+, the
-      10 s login timer covers the TLS handshake too) and logs a clear-text
-      connection as `refusing <peer>: no TLS`.
+      TLS handshake has its own 10 s, then the login another 10 s) and logs
+      a failed handshake as `TLS handshake failed with <address>`, at most
+      once every 5 minutes per address.
 - [x] **Board.** `main.py` wraps the socket after `connect()`
       (`CERT_REQUIRED`, its pinned certificate as the only CA), collects
       garbage first, and reads the bytes TLS has already decrypted before
