@@ -8,6 +8,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { execFileSync } = require('child_process');
 
 const CONFIG_ENV = 'REMOTE_SERIAL_PICO_CONFIG';
 
@@ -198,7 +199,22 @@ function sharePtyWithGroup(ptsName, fsx = fs, ids = { uid: process.getuid(), gid
     fsx.chmodSync(ptsName, 0o660);
 }
 
+// A new pty starts in the terminal's line-editing ("cooked") mode: ICANON,
+// ECHO, ICRNL, ONLCR and friends. A program that opens the port without
+// switching it to raw mode itself then (seen on the bench, issue #39):
+//   - gets nothing until a newline arrives, so a one-byte answer such as an
+//     ACK is never delivered and the protocol waits forever;
+//   - has every byte from the device echoed straight back to the device;
+//   - sees bytes changed: control characters echoed as ^X, CR and LF
+//     translated.
+// A serial line is expected to pass bytes as they are, so every port starts in
+// raw mode. A program can still change it.
+const STTY = '/bin/stty';
+function makePtyRaw(ptsName, run = (cmd, args) => execFileSync(cmd, args, { stdio: ['ignore', 'ignore', 'pipe'], timeout: 5000 })) {
+    run(STTY, ['-F', ptsName, 'raw', '-echo']);
+}
+
 module.exports = {
     CONFIG_ENV, configPathFrom, isIPv4, ipv4Of, resolveBindAddress, networkOf, detectBindInterface,
-    StateFile, readState, clean, sharePtyWithGroup, firmwareHash, firmwareFiles, parseSecrets, SecretStore
+    StateFile, readState, clean, sharePtyWithGroup, makePtyRaw, firmwareHash, firmwareFiles, parseSecrets, SecretStore
 };

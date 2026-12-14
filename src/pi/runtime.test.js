@@ -157,3 +157,9 @@ test('SecretStore with no readable file knows no board, and says why', () => {
     assert.strictEqual(store.get('e6614103e71d2c2f'), null);
     assert.ok(seen);
 });
+
+test('makePtyRaw puts a port in raw mode with no echo (issue #39)', () => {
+    const calls = [];
+    R.makePtyRaw('/dev/pts/7', (cmd, args) => calls.push([cmd, ...args]));
+    assert.deepStrictEqual(calls, [['/bin/stty', '-F', '/dev/pts/7', 'raw', '-echo']]);
+});

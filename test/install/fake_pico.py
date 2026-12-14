@@ -86,6 +86,41 @@ def read_pty(fd, n, timeout):
     return got
 
 
+def plain_program_check(sock, link, path, timeout):
+    """A program that opens the port without switching it to raw mode (issue
+    #39). A port in line-editing mode would hold a lone byte until a newline,
+    echo the device's bytes back to the device and turn LF into CR LF."""
+    ok = True
+    fd = os.open(path, os.O_RDWR | os.O_NOCTTY)   # no tty.setraw(): the port as it starts
+    try:
+        for frame in link.data_frames(b'\x06'):          # the device answers ACK, no newline
+            sock.sendall(frame)
+        got = read_pty(fd, 1, min(timeout, 3))
+        if got == b'\x06':
+            log('plain program: a lone byte from the device arrived on its own, unchanged')
+        else:
+            log(f'plain program FAIL: a lone 0x06 from the device arrived as {got!r}')
+            ok = False
+        seen, _ = pump(sock, link, lambda ev: any(k == 'data' for k, _ in ev), 1.0)
+        echoed = b''.join(v for k, v in seen if k == 'data')
+        if echoed:
+            log(f'plain program FAIL: {echoed!r} was echoed back to the device')
+            ok = False
+        else:
+            log('plain program: nothing was echoed back to the device')
+        os.write(fd, b'A\n')
+        seen, _ = pump(sock, link, lambda ev: sum(len(v) for k, v in ev if k == 'data') >= 2, timeout)
+        got = b''.join(v for k, v in seen if k == 'data')
+        if got == b'A\n':
+            log('plain program -> device OK, newline unchanged')
+        else:
+            log(f'plain program FAIL: the device got {got!r} for b"A\\n"')
+            ok = False
+    finally:
+        os.close(fd)
+    return ok
+
+
 def round_trip(sock, link, fd, to_device, from_device, timeout):
     """Node-RED writes to_device into the pty; the device answers from_device."""
     ok = True
@@ -156,11 +191,14 @@ def main():
     pts = wait_for_pty(link_path, args.timeout)
     log(f'{link_path} -> {pts}')
 
-    # What a serial client such as Node-RED does first: raw mode, no echo.
+    # First a program that does not touch the port's mode, then what a serial
+    # client such as Node-RED does: raw mode, no echo.
+    passed = plain_program_check(sock, link, link_path, args.timeout)
+
     fd = os.open(link_path, os.O_RDWR | os.O_NOCTTY)
     tty.setraw(fd)
 
-    passed = round_trip(sock, link, fd,
+    passed &= round_trip(sock, link, fd,
                         b'#255.102.255.A=UP\r',
                         b'#255.102.255.A=OK\r\n',
                         args.timeout)

@@ -63,6 +63,9 @@ def apply_uart(settings):
     print(f"[UART] Serial link is {control.describe_uart(settings)}")
 
 apply_uart(UART_SETTINGS)
+# poll() hands back the UART object itself on the Pico, its file descriptor in
+# the simulator (CPython); the relay loop recognises either.
+UART_FD = uart1.fileno() if hasattr(uart1, 'fileno') else None
 led = Pin("LED", Pin.OUT)
 
 # Counters for the `status` control command.
@@ -118,6 +121,33 @@ def blink_led():
     time.sleep(0.1)
     led.on()
     time.sleep(0.1)
+
+# Milliseconds for short timings. time.time() on the Pico has whole seconds
+# only; the simulator (CPython) has no ticks functions.
+try:
+    ticks_ms, ticks_diff = time.ticks_ms, time.ticks_diff
+except AttributeError:
+    ticks_ms = lambda: int(time.monotonic() * 1000)
+    ticks_diff = lambda a, b: a - b
+
+# Traffic is shown by turning the LED off briefly. blink_led() used to do it
+# by sleeping 200 ms on every message, which held each reply back by that
+# long: a single byte took 250-330 ms there and back (issue #39). Now the LED
+# goes off and the relay loop turns it back on once ACTIVITY_FLASH_MS has
+# passed, without ever waiting.
+ACTIVITY_FLASH_MS = 60
+flash_started = None
+
+def flash_activity():
+    global flash_started
+    led.off()
+    flash_started = ticks_ms()
+
+def end_activity_flash():
+    global flash_started
+    if flash_started is not None and ticks_diff(ticks_ms(), flash_started) >= ACTIVITY_FLASH_MS:
+        flash_started = None
+        led.on()
 
 # WiFi. The original firmware called wlan.connect() once, unguarded. On the
 # very first boot after a flash the CYW43 radio is not ready yet and that call
@@ -200,6 +230,13 @@ def create_tcp_connection():
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.settimeout(SOCKET_TIMEOUT)
             sock.connect((IP_ADDRESS, TCP_PORT))
+            try:
+                # Send short frames at once. With Nagle's algorithm a small
+                # write waits until the previous one is acknowledged, and the
+                # Pi delays its acknowledgements (issue #39).
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except (AttributeError, OSError):
+                pass
             led.on()
             print("[TCP] Connected successfully")
             tcp_backoff.reset()
@@ -287,7 +324,7 @@ def handle_server_event(sock, heartbeat, kind, value):
         uart_write_all(value)
         stats['uart_tx_bytes'] += len(value)
         print(f"[UART] Sent to UART: {safe_decode(value)!r}")
-        blink_led()
+        flash_activity()
     elif kind == 'control':
         # An authenticated command from the Pi. It is acted on here and
         # answered on the socket; nothing about it is written to the UART.
@@ -326,6 +363,10 @@ while True:
     s = create_tcp_connection()
     poller = select.poll()
     poller.register(s, select.POLLIN)
+    # The UART joins the poll once the board is registered (DATA must not be
+    # sent before), so a byte from the device wakes the loop at once instead
+    # of after up to POLL_TIMEOUT_MS (issue #39).
+    uart_polled = False
     link = PicoLink(PICO_ID, FIRMWARE_VERSION, FIRMWARE_HASH, DEVICE_KEY)
     stats['connections'] += 1
     identify_tick = 0
@@ -342,6 +383,9 @@ while True:
 
         while True:
             wdt.feed()
+            if link.registered and not uart_polled:
+                poller.register(uart1, select.POLLIN)
+                uart_polled = True
 
             # UART -> server, as opaque DATA frames: the pty on the Pi gets
             # exactly the bytes the device sent, terminators and all. Nothing
@@ -363,7 +407,7 @@ while True:
                     for chunk in link.data_frames(raw):
                         tcp_send(s, chunk)
                     print(f"[TCP] Sent {len(raw)} byte(s) to server")
-                    blink_led()
+                    flash_activity()
 
             # Server -> us. poll() sleeps until the socket has something or
             # POLL_TIMEOUT_MS passes, whichever is first. The decoder inside
@@ -374,7 +418,9 @@ while True:
             # same poll result. Checking hangup first threw the reason away, so
             # the board never learned it was refused and reconnected every
             # second instead of backing off.
-            for _, event in poller.poll(POLL_TIMEOUT_MS):
+            for obj, event in poller.poll(POLL_TIMEOUT_MS):
+                if obj is uart1 or obj == UART_FD:
+                    continue    # read at the top of the next pass
                 if event & select.POLLIN:
                     data = s.recv(RECV_SIZE)
                     if data:
@@ -395,6 +441,7 @@ while True:
                             handle_server_event(s, heartbeat, kind, value)
                     raise OSError('socket reported hangup/error')
 
+            end_activity_flash()
             now = time.time()
 
             # `identify`: blink so someone can find this board in a ceiling.
