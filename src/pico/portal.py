@@ -325,7 +325,10 @@ class Portal:
         return self.level == 'secure' and self.store.passcode_is_default()
 
     def post_passcode(self, form):
-        if self.level != 'secure':
+        # Only the default passcode can be replaced from the page: whoever is on
+        # the setup network must not be able to change a passcode once chosen
+        # (review of #45).
+        if not self.must_change_passcode():
             return redirect('/')
         new, again = form.get('passcode', ''), form.get('again', '')
         if new != again:

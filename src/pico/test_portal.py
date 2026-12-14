@@ -326,6 +326,12 @@ class TestSecure(PortalCase):
         self.assertIn('Setup passcode saved: <b>our &lt;own&gt; code</b>', page)
         self.assertNotIn('our &lt;own&gt; code', body_of(self.get('/')), 'only once')
 
+    def test_a_chosen_passcode_cannot_be_replaced_from_the_page(self):
+        self.post('/passcode', {'passcode': 'our own code', 'again': 'our own code'})
+        out = self.post('/passcode', {'passcode': 'someone else', 'again': 'someone else'})
+        self.assertEqual(header(out, 'Location'), '/')
+        self.assertEqual(W.Store().passcode({}), 'our own code')
+
     def test_an_open_board_has_no_passcode_page(self):
         self.portal.level = 'open'
         self.assertNotIn('Choose a setup passcode', body_of(self.get('/')))

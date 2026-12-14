@@ -80,10 +80,17 @@ class TestStore(BoardDir):
         self.assertEqual(self.saved()['networks'], [{'ssid': 'Home', 'password': 'new-password'},
                                                     {'ssid': 'Other', 'password': 'other-pass'}])
 
-    def test_a_saved_network_with_the_pis_name_is_not_tried_twice(self):
+    def test_a_saved_network_with_the_pis_name_and_password_is_not_tried_twice(self):
         s = W.Store()
-        s.remember('mieweb-corp', 'newer-password')
-        self.assertEqual(s.candidates(PI), [('mieweb-corp', 'newer-password')])
+        s.remember('mieweb-corp', 'pi-network-pw')
+        self.assertEqual(s.candidates(PI), [('mieweb-corp', 'pi-network-pw')])
+
+    def test_the_pis_password_is_tried_after_a_saved_one_with_the_same_name(self):
+        # The office WiFi's password changed: the deployer writes the new one to
+        # config.json, while the board still has the old one saved from its phone.
+        s = W.Store()
+        s.remember('mieweb-corp', 'older-password')
+        self.assertEqual(s.candidates(PI), [('mieweb-corp', 'older-password'), ('mieweb-corp', 'pi-network-pw')])
 
     def test_at_most_five_networks_are_kept_newest_first(self):
         s = W.Store()

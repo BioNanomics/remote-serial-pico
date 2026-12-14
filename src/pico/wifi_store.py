@@ -147,13 +147,16 @@ class Store:
 
     def candidates(self, config):
         """Every network worth trying, in order: the one that last worked,
-        then the other saved ones, then the Pi's network from config.json."""
+        then the other saved ones, then the Pi's network from config.json.
+        The Pi's network is tried even when a network of that name is saved,
+        unless with the same password: the deployer writes the new password
+        when the office WiFi's changes (review of #45)."""
         out = list(self.networks)
         ssid, password = config.get('WIFI_SSID'), config.get('WIFI_PASSWORD', '')
         # Tried exactly as the deployer wrote it: only what is typed on the
         # setup page is held to WPA2's rules.
         if (valid_ssid(ssid) and ssid != PLACEHOLDER_SSID and isinstance(password, str)
-                and ssid not in [s for s, _ in out]):
+                and (ssid, password) not in out):
             out.append((ssid, password))
         for i, (s, _) in enumerate(out):
             if s == self.last:
