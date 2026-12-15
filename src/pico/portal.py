@@ -537,14 +537,17 @@ def run(portal, ap, ssid, passcode, feed, http_port=80, dns_port=53, timeout_s=6
     except Exception:
         portal.ip = AP_IP
     http = dns = None
+    # Bound to the setup network's own address, not 0.0.0.0: while the board
+    # joins the office WiFi from this page the setup network is still up, and
+    # the page and its DNS must not answer on the office network meanwhile.
     try:
         http = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         http.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        http.bind(('0.0.0.0', http_port))
+        http.bind((portal.ip, http_port))
         http.listen(2)
         dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         dns.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        dns.bind(('0.0.0.0', dns_port))
+        dns.bind((portal.ip, dns_port))
         poller = select.poll()
         poller.register(http, select.POLLIN)
         poller.register(dns, select.POLLIN)
