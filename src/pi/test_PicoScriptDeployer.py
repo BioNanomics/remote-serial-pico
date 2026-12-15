@@ -245,6 +245,7 @@ class TestConfigAndTransfer(unittest.TestCase):
             board = cmd[-2]
             seen['cmd'] = cmd
             seen['config'] = json.load(open(board))
+            seen['marker'] = json.load(open(cmd[-3]))
             seen['dir'] = os.path.dirname(board)
             seen['mode'] = os.stat(seen['dir']).st_mode & 0o777
             return 0
@@ -261,8 +262,12 @@ class TestConfigAndTransfer(unittest.TestCase):
                          (6001, '10.42.0.1', 'e661abcd'))
         self.assertEqual(seen['mode'], 0o700)
         self.assertFalse(os.path.exists(seen['dir']), 'the directory holding the WiFi password must be removed')
-        self.assertEqual([os.path.basename(x) for x in seen['cmd'][4:-1]], D.firmware_files() + ['config.json'])
-        self.assertTrue(all(os.path.isfile(x) for x in seen['cmd'][4:-2]), 'firmware files are found next to the script')
+        self.assertEqual([os.path.basename(x) for x in seen['cmd'][4:-1]],
+                         D.firmware_files() + D.usb_only_files() + ['update.json', 'config.json'])
+        self.assertIn('boot.py', D.usb_only_files(), 'the recovery path is deployed over USB')
+        self.assertEqual(seen['marker'], {'files': [], 'boots': 0},
+                         'a USB deploy clears whatever an earlier over-the-air update left behind')
+        self.assertTrue(all(os.path.isfile(x) for x in seen['cmd'][4:-3]), 'firmware files are found next to the script')
         logged = open(log).read()
         self.assertIn('Pico detected', logged)
 
@@ -408,8 +413,11 @@ class TestSkipUnchangedDeploy(unittest.TestCase):
             with open(path, 'w') as fh:
                 fh.write(f'# {name}\n')
             self.files[name] = path
+        with open(os.path.join(src, 'boot.py'), 'w') as fh:
+            fh.write('# boot.py\n')
+        self.files['boot.py'] = os.path.join(src, 'boot.py')
         with open(os.path.join(src, 'firmware.json'), 'w') as fh:
-            json.dump({'files': ['main.py', 'net_util.py']}, fh)
+            json.dump({'files': ['main.py', 'net_util.py'], 'usb_only': ['boot.py']}, fh)
         self.conf = os.path.join(d, 'config.yaml')
         with open(self.conf, 'w') as fh:
             fh.write(f"TCP_PORT: 50000\nDeployerLog: '{os.path.join(d, 'deployer.log')}'\n"
@@ -425,7 +433,7 @@ class TestSkipUnchangedDeploy(unittest.TestCase):
                 json.dump({'WIFI_SSID': self.wifi, 'PICO_ID': serial}, fh)
             return True
 
-        def copy(port, config_path):
+        def copy(port, config_path, extra=()):
             self.calls.append('copy')
             self.sent.append(json.load(open(config_path)))
             return self.copy_ok
@@ -511,6 +519,15 @@ class TestSkipUnchangedDeploy(unittest.TestCase):
         self.run_main()
         self.assertEqual(self.calls, ['copy', 'reset'])
 
+    def test_new_boot_py_redeploys(self):
+        # boot.py only ever reaches a board over USB, so it must count.
+        self.run_main()
+        self.calls.clear()
+        with open(self.files['boot.py'], 'a') as fh:
+            fh.write('# changed\n')
+        self.run_main()
+        self.assertEqual(self.calls, ['copy', 'reset'])
+
     def test_failed_copy_keeps_the_old_key_and_is_retried_on_the_next_plug_in(self):
         self.run_main()
         key = self._key_on_record()
@@ -582,7 +599,8 @@ class TestRecordDeviceKey(unittest.TestCase):
         files = D.firmware_files()
         self.assertEqual(files[0], 'firmware.json')
         on_disk = sorted(n for n in os.listdir(D.PICO_SRC_DIR) if n.endswith('.py') and not n.startswith('test_'))
-        self.assertEqual(sorted(files[1:]), on_disk, 'every module the board imports must be deployed')
+        self.assertEqual(sorted(files[1:] + D.usb_only_files()), on_disk, 'every module the board imports must be deployed')
+        self.assertFalse(set(files) & set(D.usb_only_files()), 'boot.py is never part of an over-the-air update')
         for name in D.firmware_files():
             self.assertTrue(os.path.isfile(os.path.join(D.PICO_SRC_DIR, name)), name)
 
