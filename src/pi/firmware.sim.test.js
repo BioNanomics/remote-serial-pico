@@ -223,8 +223,9 @@ test('a single byte goes out and its answer comes back without waiting (issue #3
     times.sort((x, y) => x - y);
     const median = times[Math.floor(times.length / 2)];
     // The old firmware slept 200 ms (a blocking LED blink) after every byte it
-    // wrote to the UART before it looked at the UART again.
-    assert.ok(median < 120, `one byte there and back took ${times.map(Math.round).join(', ')} ms (median ${Math.round(median)})`);
+    // wrote to the UART, and without the UART in the poll a reply waited up to
+    // POLL_TIMEOUT_MS (50 ms) before it was read.
+    assert.ok(median < 30, `one byte there and back took ${times.map(Math.round).join(', ')} ms (median ${Math.round(median)})`);
 });
 
 test('a long command reaches the UART whole even when each write takes only part of it', { skip }, async (t) => {
