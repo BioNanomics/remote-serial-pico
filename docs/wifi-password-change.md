@@ -5,6 +5,10 @@ own `config.json`, written there over USB by the deployer. When the WiFi
 password changes, the Pi and every Pico lose the network at once, and nothing
 can reach them over the network to fix it. This page is the way back.
 
+A board whose security level is `secure` or `open` can instead be given the
+new password from a phone, through its own setup network: see
+[Setup mode](setup-portal.md). `high` boards, the default, need the steps below.
+
 Placeholders used below: `<wifi-name>`, `<pi-address>` (the Pi's usual address
 on the WiFi), `<connection-name>` (the Pi's WiFi profile in NetworkManager).
 Never put the real values or any password in this repository.

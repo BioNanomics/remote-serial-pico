@@ -406,7 +406,32 @@ def deploy_digest(files, settings_path, key):
     return h.hexdigest()
 
 
-def update_config_json(pico_serial_id, path, port, run=run, timeout=30, get_ip=None, template=None, key=None):
+SECURITY_LEVELS = ('high', 'secure', 'open')
+
+
+def security_settings(config, pico_serial_id):
+    """What config.yaml says a board may do when none of its WiFi networks
+    works (issue #41): PicoSecurity for every board, PicoSecurity.<serial> for
+    one. 'high' (the default) never offers a setup network; 'secure' offers one
+    protected by a passcode (PicoSetupPasscode, else the firmware's default,
+    which the setup page makes the person change on first use); 'open' offers
+    an open one. Anything unrecognised is 'high'."""
+    level = config.get(f'PicoSecurity.{pico_serial_id}', config.get('PicoSecurity', 'high'))
+    if level not in SECURITY_LEVELS:
+        log_message(f'WARNING: PicoSecurity {level!r} is not one of {", ".join(SECURITY_LEVELS)}; using high')
+        level = 'high'
+    out = {'SECURITY': level}
+    passcode = config.get('PicoSetupPasscode')
+    if level == 'secure' and passcode is not None:
+        if isinstance(passcode, str) and 8 <= len(passcode) <= 63:
+            out['SETUP_PASSCODE'] = passcode
+        else:
+            log_message('WARNING: PicoSetupPasscode must be 8 to 63 characters (a WPA2 passphrase); '
+                        'the board keeps its built-in default')
+    return out
+
+
+def update_config_json(pico_serial_id, path, port, run=run, timeout=30, get_ip=None, template=None, key=None, extra=None):
     """Write one board's config.json to `path`: this Pi's WiFi and address, the
     server's port, the board's serial number and its device key. Values that
     cannot be discovered stay as the template's placeholders, and that is logged.
@@ -424,6 +449,7 @@ def update_config_json(pico_serial_id, path, port, run=run, timeout=30, get_ip=N
         config_data['IP_ADDRESS'] = ip_address
     config_data['PORT'] = int(port)
     config_data['PICO_ID'] = str(pico_serial_id)
+    config_data.update(extra or {})
     if key:
         config_data['KEY'] = key
 
@@ -433,6 +459,7 @@ def update_config_json(pico_serial_id, path, port, run=run, timeout=30, get_ip=N
 
     log_message(f'config.json: ssid={ssid or "UNKNOWN"} psk={"set" if psk else "UNKNOWN"} '
                 f'(via {source}) ip={ip_address or "UNKNOWN"} port={int(port)} pico_id={pico_serial_id}'
+                + (f' security={config_data["SECURITY"]}' if 'SECURITY' in config_data else '')
                 + (' key=new' if key else ''))
     if not (ssid and psk):
         log_message('WARNING: WiFi credentials not found on this Pi; the Pico will not be able to join WiFi')
@@ -584,7 +611,8 @@ def main(argv=None):
         # re-enumerate again, forever. A board whose key was removed from the
         # store no longer matches, and is redeployed with a new one.
         settings = os.path.join(workdir, 'settings.json')
-        update_config_json(pico_serial_id, settings, port, get_ip=lambda: address_for_picos(bind))
+        update_config_json(pico_serial_id, settings, port, get_ip=lambda: address_for_picos(bind),
+                           extra=security_settings(config, pico_serial_id))
         # boot.py too: it is only ever copied over USB, so a change to it must
         # count as a change here or no board would get it.
         files = [os.path.join(PICO_SRC_DIR, name) for name in firmware_files() + usb_only_files()]
