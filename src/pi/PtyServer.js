@@ -1,11 +1,12 @@
-const net = require('net');
+const tls = require('tls');
+const crypto = require('crypto');
 const pty = require('node-pty');
 const fs = require('fs');
 const yaml = require('js-yaml');
 const path = require('path');
 const { PicoSession } = require('./session.js');
 const { ControlServer } = require('./control.js');
-const { configPathFrom, resolveBindAddress, StateFile, readState, sharePtyWithGroup, makePtyRaw, firmwareHash, firmwareBundle, SecretStore, UpdateGate, guardHandshake } = require('./runtime.js');
+const { configPathFrom, resolveBindAddress, StateFile, readState, sharePtyWithGroup, makePtyRaw, firmwareHash, firmwareBundle, SecretStore, UpdateGate, guardHandshake, PerKeyThrottle, trackPeerAddresses } = require('./runtime.js');
 
 const { createLogger, format, transports } = require('winston');
 const { combine, timestamp, printf } = format;
@@ -98,6 +99,20 @@ const firmwareUpdate = config.FirmwareUpdate === true;
 // One board at a time, and the next only once the previous one is back from its
 // update; at most two offers per board per server run (see UpdateGate).
 const updates = new UpdateGate({ enabled: firmwareUpdate, maxAttempts: 2, log: (level, msg) => logger[level](msg) });
+
+// Phase G: boards connect over TLS only. They trust exactly this certificate,
+// which the deployer wrote into each one over USB; a board that does not speak
+// TLS (firmware from before Phase G) fails the handshake and gets nothing.
+// Without the pair there is nothing to serve, so the service stops and says so.
+let tlsOptions;
+try {
+    tlsOptions = { key: fs.readFileSync(config.TlsKey || ''), cert: fs.readFileSync(config.TlsCert || ''), minVersion: 'TLSv1.2' };
+    const fp = new crypto.X509Certificate(tlsOptions.cert).fingerprint256.replace(/:/g, '').slice(0, 16).toLowerCase();
+    logger.info(`TLS certificate ${fp}; boards that do not speak TLS or do not trust it are refused`);
+} catch (err) {
+    logger.error(`Cannot load the TLS certificate and key (TlsCert, TlsKey in config.yaml): ${err.message}. Run  sudo remote-serial-pico install  to create them`);
+    setTimeout(() => process.exit(1), 500);   // let the log line out
+}
 logger.info(`Firmware updates over the air are ${firmwareUpdate ? 'ON for every board, one at a time' : 'off (ctl <name> update allows one board)'}`);
 
 function offerUpdate(serialId, info) {
@@ -399,6 +414,10 @@ const BIND_RECHECK_MS = 15000;
 let server = null;
 let boundAddress = null;
 let warnedNoAddress = false;
+// A board that cannot do TLS with this Pi retries about every 1.5 s, which
+// would be ~2,400 log lines an hour into a log that is never rotated.
+const TLS_FAIL_LOG_MS = 5 * 60 * 1000;
+const tlsFailLog = new PerKeyThrottle({ intervalMs: TLS_FAIL_LOG_MS });
 
 function listenOnBindAddress() {
     const target = resolveBindAddress(config.BindAddress);
@@ -418,7 +437,17 @@ function listenOnBindAddress() {
         logger.warn(`BindAddress moved from ${boundAddress} to ${target.address}; listening there instead`);
         server.close();
     }
-    const next = net.createServer(onPicoSocket);
+    const next = tls.createServer({ ...tlsOptions, handshakeTimeout: HANDSHAKE_TIMEOUT_MS }, onPicoSocket);
+    const peerAddress = trackPeerAddresses(next);
+    next.on('tlsClientError', (err, socket) => {
+        const address = peerAddress(socket);
+        const held = tlsFailLog.take(address);
+        if (held === null) return;
+        const more = held ? `; ${held} more from it since the last report` : '';
+        logger.warn(`TLS handshake failed with ${address} (${err.code || err.message})${more}. `
+            + 'A board on firmware from before encryption, or set up by another Pi, must be plugged into this Pi. '
+            + `Logged at most once every ${TLS_FAIL_LOG_MS / 60000} minutes per address`);
+    });
     next.on('error', (err) => {
         logger.error(`Cannot listen on ${target.address}:${config.TCP_PORT}: ${err.message}`);
         if (server === next) { server = null; boundAddress = null; }   // retried on the next check

@@ -339,8 +339,113 @@ function guardHandshake({ timeoutMs, isDone, isUpdating, onExpired, setTimer = s
     return () => { if (timer) clearTimer(timer); timer = null; };
 }
 
+// --- the Pi's TLS certificate (Phase G) ----------------------------------------
+//
+// A self-signed P-256 certificate, built here rather than by `openssl req`:
+// the validity window a clockless board needs (2000-2099) takes `-not_before`,
+// which OpenSSL only has from 3.4, and Pi OS images before trixie ship 3.0.
+// Node makes the key and the ECDSA signature; this only encodes the X.509
+// structure around them (RFC 5280), and every TLS stack the project uses
+// parses it in the tests: Node, OpenSSL (CPython, the simulator) and mbedTLS
+// (MicroPython). Boards pin the exact certificate, so it is its own CA.
+
+function der(tag, ...parts) {
+    const body = Buffer.concat(parts.map((p) => (Buffer.isBuffer(p) ? p : Buffer.from(p))));
+    let len;
+    if (body.length < 0x80) len = Buffer.from([body.length]);
+    else {
+        const bytes = [];
+        for (let n = body.length; n > 0; n >>= 8) bytes.unshift(n & 0xff);
+        len = Buffer.from([0x80 | bytes.length, ...bytes]);
+    }
+    return Buffer.concat([Buffer.from([tag]), len, body]);
+}
+const derSeq = (...p) => der(0x30, ...p);
+function derOid(oid) {
+    const [a, b, ...rest] = oid.split('.').map(Number);
+    const out = [40 * a + b];
+    for (const n of rest) {
+        const chunk = [n & 0x7f];
+        for (let v = n >>> 7; v > 0; v >>>= 7) chunk.unshift(0x80 | (v & 0x7f));
+        out.push(...chunk);
+    }
+    return der(0x06, Buffer.from(out));
+}
+function derTime(date) {
+    const p = (n, w = 2) => String(n).padStart(w, '0');
+    const y = date.getUTCFullYear();
+    const rest = `${p(date.getUTCMonth() + 1)}${p(date.getUTCDate())}${p(date.getUTCHours())}${p(date.getUTCMinutes())}${p(date.getUTCSeconds())}Z`;
+    // RFC 5280: UTCTime through 2049, GeneralizedTime from 2050.
+    return y < 2050 ? der(0x17, `${p(y % 100)}${rest}`) : der(0x18, `${p(y, 4)}${rest}`);
+}
+
+function makeTlsCertificate({ name = 'remote-serial-pico', notBefore = new Date(Date.UTC(2000, 0, 1)),
+                              notAfter = new Date(Date.UTC(2099, 11, 31, 23, 59, 59)) } = {}) {
+    const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+    const ecdsaSha256 = derSeq(derOid('1.2.840.10045.4.3.2'));
+    const dn = derSeq(der(0x31, derSeq(derOid('2.5.4.3'), der(0x0c, name))));
+    const serial = crypto.randomBytes(16);
+    serial[0] = 0x40 | (serial[0] & 0x3f);               // positive, with no leading zero byte (minimal DER)
+    const spki = publicKey.export({ type: 'spki', format: 'der' });
+    const ski = crypto.createHash('sha1').update(spki).digest();
+    const ext = (oid, critical, value) => derSeq(derOid(oid), ...(critical ? [der(0x01, Buffer.from([0xff]))] : []), der(0x04, value));
+    const extensions = der(0xa3, derSeq(
+        ext('2.5.29.19', true, derSeq(der(0x01, Buffer.from([0xff])))),       // basicConstraints: CA
+        ext('2.5.29.14', false, der(0x04, ski)),                              // subjectKeyIdentifier
+        ext('2.5.29.35', false, derSeq(der(0x80, ski))),                      // authorityKeyIdentifier (itself)
+        ext('2.5.29.17', false, derSeq(der(0x82, name)))                      // subjectAltName: DNS name
+    ));
+    const tbs = derSeq(
+        der(0xa0, der(0x02, Buffer.from([2]))),          // version 3
+        der(0x02, serial),
+        ecdsaSha256,
+        dn,
+        derSeq(derTime(notBefore), derTime(notAfter)),
+        dn,
+        spki,
+        extensions
+    );
+    const signature = crypto.sign('sha256', tbs, { key: privateKey, dsaEncoding: 'der' });
+    const certDer = derSeq(tbs, ecdsaSha256, der(0x03, Buffer.from([0]), signature));
+    const pem = (label, buf) => `-----BEGIN ${label}-----\n${buf.toString('base64').match(/.{1,64}/g).join('\n')}\n-----END ${label}-----\n`;
+    return { certPem: pem('CERTIFICATE', certDer), keyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }) };
+}
+
+// Lets something be said about each key (a peer's address) at most once per
+// interval, counting what it held back. take() returns null to stay quiet, or
+// how many were held back since the key was last reported. Keys not seen for
+// two intervals are forgotten, so the map stays as small as the set of peers
+// that are failing right now.
+class PerKeyThrottle {
+    constructor({ intervalMs = 5 * 60 * 1000, now = Date.now } = {}) {
+        this.intervalMs = intervalMs;
+        this.now = now;
+        this.seen = new Map();
+    }
+
+    take(key) {
+        const t = this.now();
+        for (const [k, e] of this.seen) if (t - e.at >= 2 * this.intervalMs) this.seen.delete(k);
+        const e = this.seen.get(key);
+        if (e && t - e.at < this.intervalMs) { e.held++; return null; }
+        this.seen.set(key, { at: t, held: 0 });
+        return e ? e.held : 0;
+    }
+}
+
+// The address of a peer whose TLS handshake failed. By the time a server's
+// tlsClientError fires the peer has usually gone and the TLS socket no longer
+// knows its address, so record it from the raw TCP socket as it arrives (the
+// TLS socket's _parent) and fall back to remoteAddress.
+function trackPeerAddresses(server) {
+    const seen = new WeakMap();
+    server.on('connection', (raw) => seen.set(raw, raw.remoteAddress));
+    return (socket) => (socket && ((socket._parent && seen.get(socket._parent)) || socket.remoteAddress)) || 'an unknown address';
+}
+
 module.exports = {
     CONFIG_ENV, configPathFrom, isIPv4, ipv4Of, resolveBindAddress, networkOf, detectBindInterface,
     StateFile, readState, clean, sharePtyWithGroup, makePtyRaw, firmwareHash, firmwareFiles, firmwareBundle,
-    parseSecrets, SecretStore, UpdateGate, guardHandshake
+    parseSecrets, SecretStore, UpdateGate, guardHandshake, makeTlsCertificate, PerKeyThrottle,
+    trackPeerAddresses
 };

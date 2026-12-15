@@ -25,6 +25,13 @@ symlinkDir: '@ROOT@/ports'
 # server, mode 0660 for the service's group: whoever may open a board's port
 # may also control the board.
 ControlSocket: '@ROOT@/data/control.sock'
+# The Pi's TLS certificate and its private key (Phase G). Every board trusts
+# only this certificate: the deployer writes it into each board's config.json
+# when the board is plugged in. `install` creates the pair if it is missing,
+# valid 2000-2099 because a board has no clock. Replacing it means plugging
+# every board into its Pi again. The key is mode 0600; never share it.
+TlsCert: '@ROOT@/data/tls-cert.pem'
+TlsKey: '@ROOT@/data/tls-key.pem'
 
 # --- root-owned: udev runs code as root against these -------------------------
 # MicroPython UF2 cache, and the auto-flash kill switch (autoflash-enabled).
@@ -50,7 +57,7 @@ TCP_PORT: 50000
 # connect to. An interface name (wlan0) is resolved to that interface's IPv4
 # address each time the service starts, so a DHCP change needs no edit. An IPv4
 # address pins it. 0.0.0.0 listens on every interface, which `doctor` reports
-# as a problem: registration is not authenticated yet.
+# as a problem: only the boards' network should reach this port.
 BindAddress: '@BIND@'
 
 # --- boards ---------------------------------------------------------------------
