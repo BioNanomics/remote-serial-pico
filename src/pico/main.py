@@ -353,6 +353,13 @@ def tls_wrap(sock):
     gc.collect()
     wdt.feed()   # connect() may have used most of the watchdog window
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    try:
+        # TLS 1.2 or newer, as the Pi requires. MicroPython's mbedTLS 3 has no
+        # older versions to refuse and no TLSVersion; the simulator (CPython)
+        # does, so it is set where it exists.
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    except AttributeError:
+        pass
     ctx.verify_mode = ssl.CERT_REQUIRED
     ctx.load_verify_locations(cadata=TLS_CERT)
     return ctx.wrap_socket(sock, server_hostname=TLS_NAME)
