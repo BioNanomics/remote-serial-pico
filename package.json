@@ -1,6 +1,6 @@
 {
   "name": "remote-serial-pico",
-  "version": "1.0.1",
+  "version": "2.0.0",
   "description": "Access remote serial devices connected to Pico with Pi",
   "main": "src/pi/installer.js",
   "scripts": {
