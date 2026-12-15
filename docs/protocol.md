@@ -3,9 +3,8 @@
 This is the contract between `src/pico/main.py` (MicroPython, on the board) and
 `src/pi/PtyServer.js` (Node, on the Pi). Two codebases, two languages, two
 machines: if they disagree on one byte, blinds stop moving. Every change to
-this file is a physical visit to every Pico in the building, so the frame
-layout below is frozen. Only payload contents of not-yet-implemented opcodes
-may still be filled in.
+this file is a physical visit to every Pico in the building, so version 1 is
+frozen (see Status below).
 
 Every byte between a Pico and `PtyServer` travels inside a TLS connection
 (see "Transport"), and inside that, inside a frame. There is no
@@ -14,11 +13,25 @@ unauthenticated mode either: a board gets nothing until it has proved it holds
 its device key, and from then on every frame carries an authentication tag
 (see "Authentication").
 
-**Status.** The frame layout has not changed since it was first written down.
-Authentication was specified (this revision) before any board was flashed with
-v1, in response to the review on issue #19 (finding S6), so `VER` is still 1.
-Nothing here has run on a physical board yet; until it has, treat "frozen" as
-"frozen pending the bench test".
+**Status: frozen, version 1, since 2026-12-15** (`main` at `d25902f`, the
+merge of Phase G, #42). The frame layout, the opcodes and their payloads,
+authentication and the TLS transport described here do not change any more.
+
+- A new feature takes an opcode from a reserved range (`0x50`–`0x5F`, or any
+  code not in the table) and must be safe for a board that does not know it:
+  such a board replies `ERROR` code 2 and ignores the frame.
+- Anything that cannot be added that way is version 2, which means visiting
+  every board with a USB cable (`docs/rollout.md`). Avoid.
+
+Every opcode here has run on hardware (Pi 4 + Pico W on the office WiFi,
+2026-12-02 to 2026-12-14): registration and authentication, `DATA` with every
+byte value, the control commands, a firmware update with rollback, all over
+TLS. Results are in #33–#36 and #42. The bench run on the release build
+(`docs/rollout.md`, step 3) checks it again.
+
+The frame layout has not changed since it was first written down.
+Authentication was added before any board was flashed with v1, in response to
+the review on issue #19 (finding S6), so `VER` is still 1.
 
 This replaces the v0 protocol (bare `pico_<id>` / `PING` / raw device bytes),
 which had no delimiters and therefore could not tell device data apart from
@@ -104,7 +117,7 @@ opaque.
 | `0x40` | `UPDATE_OFFER` | Pi → Pico | JSON: one file `{"name": str, "len": int, "sha256": hex}`, or the commit `{"commit": true, "hash": str, "files": [str]}` | F |
 | `0x41` | `UPDATE_CHUNK` | Pi → Pico | bytes: 4-byte BE offset + data, for the file on offer | F |
 | `0x42` | `UPDATE_RESULT` | Pico → Pi | JSON `{"ok": bool, "msg": str}`, plus `"hash"` when ok | F |
-| `0x50`–`0x5F` | reserved | | encryption negotiation, do not assign | G |
+| `0x50`–`0x5F` | reserved | | free for future features. Phase G uses TLS around the connection, not opcodes, so nothing uses this range | – |
 
 Codes not in this table are invalid. A receiver that sees one replies `ERROR`
 code 2 and ignores the frame.

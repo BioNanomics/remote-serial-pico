@@ -120,7 +120,7 @@ Changing it later is another USB provisioning.
 
 ## Checklist (mirrors #19)
 
-- [ ] Protocol frozen (after Phase G)
+- [x] Protocol frozen (after Phase G): 2026-12-15, `main` at `d25902f`
 - [ ] Release build tagged, firmware hash recorded
 - [ ] Bench run on the release build passed
 - [ ] Security level chosen and recorded for every board
