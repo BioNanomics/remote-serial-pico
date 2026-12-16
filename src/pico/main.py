@@ -22,7 +22,7 @@ from net_util import (safe_decode, send_all, firmware_hash, Backoff,
 # runs without anyone walking over to it. Bumped on main once a change that
 # ships to a board is merged, not in the pull request (the hash already tells
 # unreleased builds apart).
-FIRMWARE_VERSION = '1.1.0'
+FIRMWARE_VERSION = '2.0.0'
 FIRMWARE_HASH = firmware_hash()
 
 # Load network configuration
