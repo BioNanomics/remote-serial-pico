@@ -198,6 +198,7 @@ service after editing it: `sudo systemctl restart ptyserver.service`.
 | `FirmwareMismatch` | What to do with a board whose firmware is not what this Pi would deploy: `refuse` (default) turns it away until it is plugged into the Pi again, `warn` serves it and logs. See [docs/protocol.md](./docs/protocol.md) |
 | `PicoSecurity` | What a board does when none of its WiFi networks works: `high` (default) keeps trying, `secure` offers a passcode-protected setup network, `open` an open one. `PicoSecurity.<serial>` overrides it for one board. See [docs/setup-portal.md](./docs/setup-portal.md) |
 | `PicoSetupPasscode` | Optional. The starting passcode of a `secure` board's setup network (8 to 63 characters, default `pico-setup`); the setup page makes the first person who uses it choose a new one |
+| `BlindsBoard`, `Blind.<name>` | Optional. The board the MechoNet blinds hang off, and one line per blind (`Blind.Drew: 20`). With them set, `install` runs a bridge that shows the blinds in the Apple Home app. See [docs/homekit-bridge.md](./docs/homekit-bridge.md); for the people using them on their iPhones, [docs/home-app-setup.md](./docs/home-app-setup.md) |
 
 ### Install options
 

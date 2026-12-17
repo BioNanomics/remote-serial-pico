@@ -50,6 +50,7 @@ function ctxIn(dir, extra = {}) {
     const system = {
         unitPath: path.join(dir, 'etc', 'ptyserver.service'),
         firewallUnitPath: path.join(dir, 'etc', 'remote-serial-pico-firewall.service'),
+        bridgeUnitPath: path.join(dir, 'etc', 'blinds-bridge.service'),
         rulesDir: path.join(dir, 'rules.d'),
         ...(extra.system || {})
     };
@@ -621,6 +622,77 @@ test('--firewall refuses to guess a subnet when the server listens everywhere', 
     assert.strictEqual(I.stepFirewall(ctx).result, 'failed');
 });
 
+// --- Home app bridge for the blinds -------------------------------------------
+
+const HAP_OK = { 'importlib.metadata': { stdout: '6.0.1\n' } };
+function withBlinds(ctx, extra = '') {
+    fs.appendFileSync(ctx.cfg.configPath, `BlindsBoard: Blinds_pico\nBlind.Drew: 20\nBlind.Raj: 19\n${extra}`);
+}
+
+test('the blinds bridge is off, and installs nothing, until config.yaml names a BlindsBoard', () => {
+    const d = tmp(); const ctx = ctxIn(d); installedTree(ctx); I.stepConfig(ctx);
+    const res = I.stepBlindsBridge(ctx);
+    assert.strictEqual(res.result, 'ok');
+    assert.match(res.detail, /BlindsBoard/);
+    assert.ok(!ctx.run.calls.some(c => /pip|systemctl/.test(c)), ctx.run.calls.join('\n'));
+    assert.ok(!fs.existsSync(ctx.cfg.bridgeUnitPath));
+});
+
+test('with blinds listed, install pins the HomeKit library, writes a hardened unit, and starts it once', () => {
+    const d = tmp(); let ctx = ctxIn(d); installedTree(ctx); I.stepConfig(ctx); withBlinds(ctx);
+    const res = I.stepBlindsBridge(ctx);
+    assert.strictEqual(res.result, 'changed', res.detail);
+    assert.match(res.detail, /2 blind\(s\) on Blinds_pico/);
+    assert.ok(ctx.run.calls.includes(`${ctx.cfg.venvDir}/bin/pip install -q ${I.BRIDGE_PIP}`));
+    assert.match(I.BRIDGE_PIP, /^HAP-python==\d+\.\d+\.\d+$/, 'pinned exactly');
+    assert.ok(ctx.run.calls.includes('systemctl enable blinds-bridge.service'));
+    assert.ok(ctx.run.calls.includes('systemctl restart blinds-bridge.service'));
+    const unit = fs.readFileSync(ctx.cfg.bridgeUnitPath, 'utf8');
+    assert.match(unit, /^User=rspico$/m);
+    assert.match(unit, /^UMask=0077$/m, 'the pairing file holds a private key');
+    assert.match(unit, new RegExp(`^ReadWritePaths=${ctx.cfg.dataDir}$`, 'm'));
+    assert.match(unit, new RegExp(`^ExecStart=${ctx.cfg.venvDir}/bin/python ${ctx.cfg.appDir}/src/pi/blinds_bridge.py --config ${ctx.cfg.configPath}$`, 'm'));
+    assert.match(unit, /^ProtectSystem=strict$/m);
+
+    ctx = ctxIn(d, { run: fakeRun({ ...HEALTHY, ...HAP_OK }) });
+    assert.strictEqual(I.stepBlindsBridge(ctx).result, 'ok');
+    assert.ok(!ctx.run.calls.some(c => /pip|systemctl (enable|restart|start|daemon-reload)/.test(c)), ctx.run.calls.join('\n'));
+});
+
+test('the blinds bridge restarts after an upgrade or a config change, and a wrong library version is replaced', () => {
+    const d = tmp(); let ctx = ctxIn(d); installedTree(ctx); I.stepConfig(ctx); withBlinds(ctx);
+    I.stepBlindsBridge(ctx);
+    ctx = ctxIn(d, { run: fakeRun({ ...HEALTHY, ...HAP_OK }) });
+    ctx.flags.configChanged = true;
+    assert.strictEqual(I.stepBlindsBridge(ctx).result, 'changed');
+    assert.ok(ctx.run.calls.includes('systemctl restart blinds-bridge.service'));
+
+    ctx = ctxIn(d, { run: fakeRun({ ...HEALTHY, 'importlib.metadata': { stdout: '5.0.0\n' } }) });
+    assert.strictEqual(I.stepBlindsBridge(ctx).result, 'changed');
+    assert.ok(ctx.run.calls.includes(`${ctx.cfg.venvDir}/bin/pip install -q ${I.BRIDGE_PIP}`));
+    assert.ok(ctx.run.calls.includes('systemctl restart blinds-bridge.service'));
+});
+
+test('a failed pip install stops the step with the reason', () => {
+    const d = tmp(); const ctx = ctxIn(d, { run: fakeRun({ 'pip install': { status: 1, stderr: 'ERROR: no network' } }) });
+    installedTree(ctx); I.stepConfig(ctx); withBlinds(ctx);
+    const res = I.stepBlindsBridge(ctx);
+    assert.strictEqual(res.result, 'failed');
+    assert.match(res.detail, /no network/);
+    assert.ok(!fs.existsSync(ctx.cfg.bridgeUnitPath));
+});
+
+test('taking BlindsBoard out of config.yaml stops and removes the bridge', () => {
+    const d = tmp(); let ctx = ctxIn(d); installedTree(ctx); I.stepConfig(ctx); withBlinds(ctx);
+    I.stepBlindsBridge(ctx);
+    fs.writeFileSync(ctx.cfg.configPath, fs.readFileSync(ctx.cfg.configPath, 'utf8').replace(/^BlindsBoard:.*$/m, ''));
+    ctx = ctxIn(d);
+    const res = I.stepBlindsBridge(ctx);
+    assert.strictEqual(res.result, 'changed');
+    assert.ok(ctx.run.calls.includes('systemctl disable --now blinds-bridge.service'));
+    assert.ok(!fs.existsSync(ctx.cfg.bridgeUnitPath));
+});
+
 // --- firmware cache ----------------------------------------------------------
 
 function manifestApp(d, images) {
@@ -740,6 +812,19 @@ test('a full install succeeds, a second one changes nothing, and nothing it made
     assert.deepStrictEqual(ww, []);
 });
 
+test('a full install with blinds listed sets the bridge up, and a second one changes nothing', () => {
+    const d = tmp();
+    const base = { ...HEALTHY, 'dpkg-query': { stdout: 'install ok installed' }, 'id -nG pi': { stdout: 'pi rspico' }, 'id -gn rspico': { stdout: 'rspico' } };
+    const { ctx } = fullInstall(d);
+    withBlinds(ctx);
+    const first = fullInstall(d, { run: fakeRun(base) });
+    assert.strictEqual(first.code, 0, first.lines.join('\n'));
+    assert.ok(first.lines.some(l => l.startsWith('CHANGED') && l.includes('blinds bridge')), first.lines.join('\n'));
+    const second = fullInstall(d, { run: fakeRun({ ...base, ...HAP_OK }) });
+    assert.strictEqual(second.code, 0, second.lines.join('\n'));
+    assert.ok(second.lines.some(l => l.includes('Done. 0 change(s)')), second.lines.join('\n'));
+});
+
 test('a second install never rewrites config.yaml, the serial map or the key store', () => {
     const d = tmp();
     const { ctx } = fullInstall(d);
@@ -784,6 +869,35 @@ test('doctor passes on a fully installed machine', () => {
     const bad = checks.filter(x => !x.ok);
     assert.deepStrictEqual(bad, [], JSON.stringify(bad, null, 1));
     assert.strictEqual(I.doctor(ctx), 0);
+});
+
+test('doctor checks the blinds bridge only where blinds are configured, and guards its pairing key', () => {
+    const d = tmp();
+    let { checks } = doctorOn(d, HAP_OK);
+    assert.ok(!checks.some(c => c.name.startsWith('blinds bridge')), 'no blinds: nothing to check');
+
+    const { ctx } = doctorOn(d);
+    withBlinds(ctx);
+    const bridgeDown = { 'is-active': { stdout: 'active' } };
+    bridgeDown['is-active'] = (cmd, args) => ({ stdout: args.includes('blinds-bridge.service') ? 'inactive' : 'active' });
+    ({ checks } = doctorOn(d, { ...bridgeDown, 'importlib.metadata': { status: 1, stdout: '' } }));
+    const lib = checks.find(c => c.name === 'blinds bridge library');
+    assert.ok(lib && !lib.ok && lib.hint, JSON.stringify(checks));
+    const running = checks.find(c => c.name === 'blinds bridge running');
+    assert.ok(running && !running.ok && /inactive/.test(running.detail), JSON.stringify(running));
+    ({ checks } = doctorOn(d, HAP_OK));
+    assert.ok(checks.find(c => c.name === 'blinds bridge running').ok, 'installed and active');
+
+    const conf = I.parseFlatYaml(fs.readFileSync(ctx.cfg.configPath, 'utf8'));
+    const pairing = path.join(path.dirname(conf.StateFile), 'blinds-bridge.state');
+    fs.writeFileSync(pairing, '{}', { mode: 0o644 }); fs.chmodSync(pairing, 0o644);
+    ({ checks } = doctorOn(d, HAP_OK));
+    const p = checks.find(c => c.name === 'blinds bridge pairing');
+    assert.ok(p && !p.ok && /private key/.test(p.detail), JSON.stringify(p));
+    fs.chmodSync(pairing, 0o600);
+    ({ checks } = doctorOn(d, HAP_OK));
+    assert.ok(checks.find(c => c.name === 'blinds bridge pairing').ok);
+    assert.ok(checks.find(c => c.name === 'blinds bridge library').ok);
 });
 
 test('doctor fails loudly with hints on an empty machine', () => {

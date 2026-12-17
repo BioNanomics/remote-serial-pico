@@ -39,7 +39,12 @@ jobs:
       - name: pico tests (frame, net_util)
         run: python -m unittest discover -s src/pico -p 'test_*.py' -v
 
-      - name: pi python tests (flasher, deployer)
+      # The blinds bridge's Home app tests need the HomeKit library, at the
+      # version the installer pins (BRIDGE_PIP in installer.js).
+      - name: HomeKit library for the blinds bridge tests
+        run: pip install "$(node -p "require('./src/pi/installer.js').BRIDGE_PIP")"
+
+      - name: pi python tests (flasher, deployer, blinds bridge)
         run: python -m unittest discover -s src/pi -p 'test_*.py' -v
 
   install:

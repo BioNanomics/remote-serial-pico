@@ -55,6 +55,8 @@ const SYSTEM = Object.freeze({
     unitName: 'ptyserver.service',
     firewallUnitPath: '/etc/systemd/system/remote-serial-pico-firewall.service',
     firewallUnitName: 'remote-serial-pico-firewall.service',
+    bridgeUnitPath: '/etc/systemd/system/blinds-bridge.service',
+    bridgeUnitName: 'blinds-bridge.service',
     rulesDir: '/etc/udev/rules.d',
     nft: '/usr/sbin/nft',
     aptPackages: ['python3', 'python3-venv', 'python3-pip', 'build-essential', 'udisks2']
@@ -287,6 +289,48 @@ function renderUnit({ user, nodePath, cfg }) {
         'RestrictSUIDSGID=yes',
         'LockPersonality=yes',
         '# AF_NETLINK: how the server reads the interface address it binds to.',
+        'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK',
+        '',
+        '[Install]',
+        'WantedBy=multi-user.target',
+        ''
+    ].join('\n');
+}
+
+// The Home app bridge for the blinds (src/pi/blinds_bridge.py). It runs as the
+// service user from the root-owned venv, and writes only its pairing and the
+// blinds' last levels in the data directory: UMask 077, because the pairing
+// file holds the bridge's private key.
+function renderBridgeUnit(cfg, user) {
+    return [
+        '[Unit]',
+        'Description=remote-serial-pico: Home app bridge for the blinds',
+        `After=network-online.target ${cfg.unitName}`,
+        'Wants=network-online.target',
+        '',
+        '[Service]',
+        `ExecStart=${path.join(cfg.venvDir, 'bin', 'python')} ${cfg.appDir}/src/pi/blinds_bridge.py --config ${cfg.configPath}`,
+        'Restart=always',
+        'RestartSec=5',
+        `User=${user}`,
+        `Group=${user}`,
+        'UMask=0077',
+        'Environment=PYTHONDONTWRITEBYTECODE=1',
+        'StandardOutput=journal',
+        'StandardError=journal',
+        'SyslogIdentifier=blinds-bridge',
+        '',
+        'NoNewPrivileges=yes',
+        'ProtectSystem=strict',
+        `ReadWritePaths=${cfg.dataDir}`,
+        'ProtectHome=yes',
+        'PrivateTmp=yes',
+        'ProtectKernelTunables=yes',
+        'ProtectKernelModules=yes',
+        'ProtectControlGroups=yes',
+        'RestrictSUIDSGID=yes',
+        'LockPersonality=yes',
+        '# AF_NETLINK: how zeroconf lists the addresses it announces the bridge on.',
         'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK',
         '',
         '[Install]',
@@ -538,6 +582,56 @@ function stepVenv(ctx) {
     if (r.status !== 0) return { result: 'failed', detail: lastLine(r.stderr) };
     ctx.run('chmod', ['-R', 'go-w', c.venvDir]);
     return { result: 'changed', detail: 'created venv and installed rshell' };
+}
+
+// HomeKit library for the blinds bridge, pinned like node-pty: an upgrade is a
+// change to this line, tested on the bench first.
+const BRIDGE_PIP = 'HAP-python==6.0.1';
+
+function bridgeWanted(conf) {
+    return !!(conf && conf.BlindsBoard);
+}
+
+function bridgeLibraryVersion(ctx) {
+    const r = ctx.run(path.join(ctx.cfg.venvDir, 'bin', 'python'),
+        ['-c', "import importlib.metadata as m, pyhap; print(m.version('HAP-python'))"]);
+    return r.status === 0 ? r.stdout.trim() : null;
+}
+
+// On when config.yaml names a BlindsBoard, off (and removed) when it does not.
+function stepBlindsBridge(ctx) {
+    const c = ctx.cfg, fsx = ctx.fsx;
+    const conf = readConfig(ctx) || {};
+    if (!bridgeWanted(conf)) {
+        if (!fsx.existsSync(c.bridgeUnitPath)) return { result: 'ok', detail: 'off (no BlindsBoard in config.yaml; see docs/homekit-bridge.md)' };
+        ctx.run('systemctl', ['disable', '--now', c.bridgeUnitName]);
+        fsx.rmSync(c.bridgeUnitPath, { force: true });
+        ctx.run('systemctl', ['daemon-reload']);
+        return { result: 'changed', detail: 'removed (no BlindsBoard in config.yaml); its pairing stays in the data directory' };
+    }
+    const want = BRIDGE_PIP.split('==')[1];
+    let libChanged = false;
+    if (bridgeLibraryVersion(ctx) !== want) {
+        const r = ctx.run(path.join(c.venvDir, 'bin', 'pip'), ['install', '-q', BRIDGE_PIP]);
+        if (r.status !== 0) return { result: 'failed', detail: `pip install ${BRIDGE_PIP}: ${lastLine(r.stderr)}` };
+        ctx.run('chmod', ['-R', 'go-w', c.venvDir]);
+        libChanged = true;
+    }
+    const w = writeIfChanged(fsx, c.bridgeUnitPath, renderBridgeUnit(c, c.serviceUser), 0o644);
+    const cmds = [];
+    if (w !== 'unchanged') cmds.push(['daemon-reload']);
+    if (ctx.run('systemctl', ['is-enabled', c.bridgeUnitName]).stdout !== 'enabled') cmds.push(['enable', c.bridgeUnitName]);
+    if (w !== 'unchanged' || libChanged || ctx.flags.appChanged || ctx.flags.configChanged) cmds.push(['restart', c.bridgeUnitName]);
+    else if (ctx.run('systemctl', ['is-active', c.bridgeUnitName]).stdout !== 'active') cmds.push(['start', c.bridgeUnitName]);
+    for (const args of cmds) {
+        const r = ctx.run('systemctl', args);
+        if (r.status !== 0) return { result: 'failed', detail: `systemctl ${args.join(' ')}: ${lastLine(r.stderr)}` };
+    }
+    const blinds = Object.keys(conf).filter(k => k.startsWith('Blind.')).length;
+    const what = `${blinds} blind(s) on ${conf.BlindsBoard}`;
+    if (!cmds.length && !libChanged) return { result: 'ok', detail: `${what}; running` };
+    return { result: 'changed', detail: `${what}${libChanged ? `; installed ${BRIDGE_PIP}` : ''}; ${cmds.map(a => a.join(' ')).join('; ')}. ` +
+        `First time: the setup code is in  sudo journalctl -u ${c.bridgeUnitName} | grep "setup code"` };
 }
 
 function defaultRouteDev(ctx) {
@@ -914,6 +1008,7 @@ const INSTALL_STEPS = [
     ['firewall', stepFirewall],
     ['systemd service', stepService],
     ['service running', stepVerify],
+    ['blinds bridge', stepBlindsBridge],
     ['firmware cache', stepFirmware]
 ];
 
@@ -1094,6 +1189,24 @@ function doctorChecks(ctx) {
     } catch {}
     add('firmware cache', fwOk, fwDetail, `${reinstall}   (online, or with --firmware-from <dir>)`);
 
+    if (bridgeWanted(conf)) {
+        const lib = bridgeLibraryVersion(ctx);
+        const want = BRIDGE_PIP.split('==')[1];
+        add('blinds bridge library', lib === want, lib ? `HAP-python ${lib}${lib === want ? '' : `, expected ${want}`}` : 'HAP-python not installed in the venv', reinstall);
+        const bEnabled = ctx.run('systemctl', ['is-enabled', c.bridgeUnitName]).stdout;
+        const bActive = ctx.run('systemctl', ['is-active', c.bridgeUnitName]).stdout;
+        add('blinds bridge running', fsx.existsSync(c.bridgeUnitPath) && bEnabled === 'enabled' && bActive === 'active',
+            !fsx.existsSync(c.bridgeUnitPath) ? `${c.bridgeUnitPath} missing` : `${bEnabled || 'not enabled'}, ${bActive || 'inactive'}`,
+            fsx.existsSync(c.bridgeUnitPath) ? `sudo systemctl enable --now ${c.bridgeUnitName}; sudo journalctl -u ${c.bridgeUnitName} -n 30` : reinstall);
+        const pairing = String(conf.BlindsBridgeState || path.join(conf.StateFile ? path.dirname(String(conf.StateFile)) : c.dataDir, 'blinds-bridge.state'));
+        const ps = stat(pairing);
+        if (ps) {
+            const pOk = (ps.mode & 0o077) === 0 && !!svc && ps.uid === svc.uid;
+            add('blinds bridge pairing', pOk, pOk ? `${pairing} (${(ps.mode & 0o777).toString(8)}, ${c.serviceUser})` : `${pairing} is mode ${(ps.mode & 0o777).toString(8)}, owner uid ${ps.uid}: it holds the bridge's private key`,
+                `sudo chown ${c.serviceUser} ${pairing} && sudo chmod 600 ${pairing}`);
+        }
+    }
+
     if (fsx.existsSync(c.firewallUnitPath)) {
         const fw = ctx.run('systemctl', ['is-active', c.firewallUnitName]).stdout;
         add('firewall', fw === 'active', fw === 'active' ? `port limited to the Pico subnet (${c.firewallRules})` : (fw || 'inactive'), `sudo systemctl restart ${c.firewallUnitName}`);
@@ -1197,5 +1310,6 @@ module.exports = {
     treeFiles, treeHash, readStamp,
     packageInstalled, stepAptPackages, stepServiceUser, stepDirectories, stepApp, stepVenv, stepConfig, missingConfigLines, stepState, stepTls, tlsCertInfo,
     stepUdevRules, stepFirewall, stepService, stepVerify, stepFirmware, listeners, listenState, picoSubnet,
+    renderBridgeUnit, stepBlindsBridge, bridgeWanted, BRIDGE_PIP,
     INSTALL_STEPS, install, doctorChecks, doctor, status, usage, controlSocketPath, readConfig
 };
