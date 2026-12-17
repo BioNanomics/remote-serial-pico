@@ -58,6 +58,9 @@ COMMAND_GAP_S = 0.3
 # times in a row; the same level to the same blind within this window is sent once.
 REPEAT_WINDOW_S = 5.0
 
+# HomeKit accessory id of blind N is AID_BASE + N (ids 1 and 7 are reserved).
+AID_BASE = 100
+
 
 def nearest_level(position):
     """The MechoNet level closest to a Home app position (0-100)."""
@@ -187,7 +190,10 @@ def build_driver(settings, line, positions):
         category = CATEGORY_WINDOW_COVERING
 
         def __init__(self, driver, name, number):
-            super().__init__(driver, name)
+            # The accessory id follows the blind number, so the Home app keeps
+            # each blind's room and settings when the list in config.yaml is
+            # reordered or grows.
+            super().__init__(driver, name, aid=AID_BASE + int(number))
             self.number = number
             self.arrival = None
             self.last_sent = (None, 0.0)   # (level, time.monotonic())

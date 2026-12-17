@@ -149,6 +149,12 @@ class HomeKit(unittest.TestCase):
         self.assertEqual([b.current.get_value() for b in self.blinds], [0, 100])
         self.assertEqual([b.target.get_value() for b in self.blinds], [0, 100])
 
+    def test_each_blind_keeps_its_homekit_id_whatever_the_order(self):
+        self.assertEqual([b.aid for b in self.blinds], [120, 119])
+        _, again = bb.build_driver(dict(self.settings, blinds=[('Raj', '19'), ('Drew', '20'), ('Eight', '08')]),
+                                   bb.SerialLine(self.settings['port'], gap_s=0), self.positions)
+        self.assertEqual({b.display_name: b.aid for b in again}, {'Raj': 119, 'Drew': 120, 'Eight': 108})
+
     def test_moving_a_blind_in_the_home_app_sends_its_command(self):
         drew = self.blinds[0]
         drew.target.client_update_value(60)       # what the Home app does
