@@ -121,7 +121,7 @@ Changing it later is another USB provisioning.
 ## Checklist (mirrors #19)
 
 - [x] Protocol frozen (after Phase G): 2026-12-15, `main` at `d25902f`
-- [ ] Release build tagged, firmware hash recorded
+- [x] Release build tagged, firmware hash recorded: `v2.0.0` on `2715d46`, hash `37b5be0b8f327850`
 - [x] Bench run on the release build passed: 2026-12-15, results on #48
 - [x] Security level chosen and recorded for every board: 2026-12-15, blinds
       and lights boards both `high` (they act on the world; Doug on #41), so the
