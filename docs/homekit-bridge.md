@@ -49,7 +49,8 @@ has the setup code can add it.
    or an admin).
 
 Once paired, the bridge accepts no new pairing; everyone in the Home sees the
-blinds through it. To keep the Home screen tidy, put the blinds in one room
+blinds through it. For the people who use the blinds (inviting them, finding
+and moving a blind, automations), see [docs/home-app-setup.md](home-app-setup.md). To keep the Home screen tidy, put the blinds in one room
 (Home Settings → Rooms), or group them (a blind's settings → **Group with Other
 Accessories**). A group tile moves every blind in it at once.
 
@@ -64,6 +65,10 @@ sudo systemctl restart blinds-bridge.service
 The Home app knows each blind by its **number**, so reordering lines or changing
 a name keeps its room and settings; changing a number makes it a new blind.
 No new pairing is needed.
+
+A name changed here reaches only blinds the Home app has not seen yet: once a
+blind has been added, the Home app keeps its own name for it. Rename it there
+too (long-press the blind → settings → its name).
 
 ## What the bridge sends
 
