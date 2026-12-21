@@ -1,4 +1,9 @@
 # About
+> The continuation of this project (issue #19: provisioning, device
+> authentication, OTA updates, TLS; released as v2.0.0) lives at
+> [BioNanomics/remote-serial-pico-v2](https://github.com/BioNanomics/remote-serial-pico-v2).
+> This repository keeps the original design.
+
 Ever need a serial port far away from your Raspberry Pi? Wish you could use WiFi to talk to a serial device without having to run a wire? This project is for you.
 
 ## How it works
