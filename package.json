@@ -1,19 +1,18 @@
 {
   "name": "remote-serial-pico",
-  "version": "2.0.0",
+  "version": "1.0.1",
   "description": "Access remote serial devices connected to Pico with Pi",
-  "main": "src/pi/installer.js",
+  "main": "remote-serial-pico.js",
   "scripts": {
-    "test": "node --test src/pi/*.test.js",
-    "test:install": "bash test/install/run.sh",
-    "start": "node src/pi/PtyServer.js"
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "start": "node remote-serial-pico.js"
   },
   "bin": {
     "remote-serial-pico": "./bin/remote-serial-pico.js"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/BioNanomics/remote-serial-pico.git"
+    "url": "git+https://github.com/RajkumarGara/remote-serial-pico.git"
   },
   "keywords": [
     "raspberry-pi",
@@ -30,12 +29,12 @@
   "dependencies": {
     "js-yaml": "^4.1.0",
     "moment-timezone": "^0.5.45",
-    "node-pty": "1.0.0",
+    "node-pty": "^1.0.0",
     "winston": "^3.12.0",
     "winston-syslog": "^2.7.0"
   },
   "bugs": {
-    "url": "https://github.com/BioNanomics/remote-serial-pico/issues"
+    "url": "https://github.com/RajkumarGara/remote-serial-pico/issues"
   },
-  "homepage": "https://github.com/BioNanomics/remote-serial-pico#readme"
+  "homepage": "https://github.com/RajkumarGara/remote-serial-pico#readme"
 }

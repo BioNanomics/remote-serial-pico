@@ -1,64 +1,41 @@
 #!/usr/bin/env node
-'use strict';
-// Thin command-line wrapper. All the logic (and the tests) live in
-// src/pi/installer.js so it can be exercised without touching a real Pi.
 
-const { parseArgs, makeContext, install, doctor, status, usage } = require('../src/pi/installer.js');
+const { execSync } = require('child_process');
 
-// `ctl <name> <command...>` has its own arguments and talks to the running
-// server, so it is handled before the installer's option parsing.
-if ((process.argv[2] || '').toLowerCase() === 'ctl') {
-    const ctl = require('../src/pi/ctl.js');
-    const { controlSocketPath } = require('../src/pi/installer.js');
-    const words = process.argv.slice(3);
-    if (words.length === 0 || words.includes('-h') || words.includes('--help')) {
-        process.stdout.write(ctl.USAGE);
-        process.exit(words.length === 0 ? 2 : 0);
-    }
-    const request = ctl.parseCtl(words);
-    if (request.error) {
-        process.stderr.write(`${request.error}\n\n${ctl.USAGE}`);
-        process.exit(2);
-    }
-    const socketPath = controlSocketPath(makeContext());
-    if (!socketPath) {
-        process.stderr.write('no ControlSocket in config.yaml: run  sudo remote-serial-pico install,  or add the key from config.example.yaml\n');
-        process.exit(1);
-    }
-    ctl.run(request, socketPath).then((code) => process.exit(code));
-    return;
+const installRshellCommands = [
+  'if [ ! -d "/home/project" ]; then sudo mkdir -m 777 /home/project; fi',
+  'cd /home/project',
+  'sudo apt update && sudo apt install -y python3-venv python3-pip',
+  'python3 -m venv myenv',
+  '/home/project/myenv/bin/pip install rshell'
+].join(' && ');
+
+const npmInstallCommand = 'sudo npm install';
+
+const setupProjectCommands = `
+cd /home/project && 
+if [ ! -d "remote-serial-pico" ] || [ -z "$(ls -A remote-serial-pico)" ]; then 
+  git clone https://github.com/RajkumarGara/remote-serial-pico; 
+else 
+  echo "Directory remote-serial-pico already exists and is not empty. Skipping clone."; 
+fi && 
+cd /home/project/remote-serial-pico/src/pi && 
+sudo cp 99-pico.rules /etc/udev/rules.d/ && 
+sudo udevadm control --reload-rules && 
+sudo udevadm trigger &&
+sudo cp ptyserver.service /etc/systemd/system
+`;
+
+function runCommands(commands) {
+  execSync(commands, { stdio: 'inherit', shell: true });
 }
 
-const opts = parseArgs(process.argv.slice(2));
-if (opts.errors.length) {
-    process.stderr.write(`${opts.errors.join('\n')}\n\n${usage()}`);
-    process.exit(2);
-}
-
-let code;
-if (opts.help) {
-    process.stdout.write(usage());
-    code = 0;
-} else {
-    switch (opts.command) {
-        case 'install':
-        case 'i':
-            code = install(makeContext({ opts }));
-            break;
-        case 'doctor':
-            code = doctor(makeContext({ opts }));
-            break;
-        case 'status':
-            code = status(makeContext({ opts }));
-            break;
-        case '':
-        case 'help':
-            process.stdout.write(usage());
-            code = opts.command ? 0 : 2;
-            break;
-        default:
-            process.stderr.write(`unknown command: ${opts.command}\n\n${usage()}`);
-            code = 2;
-    }
-}
-process.exit(code);
+console.log("Installing rshell and other dependencies...");
+runCommands(installRshellCommands);
+console.log("Installing dependencies listed in package.json...");
+runCommands(npmInstallCommand);
+console.log("Setting up remote-serial-pico project...");
+runCommands(setupProjectCommands);
+console.log("Starting the project...");
+runCommands(`systemctl start ptyserver.service`);
+// execSync('node PtyServer.js', { stdio: 'inherit', cwd: '/home/project/remote-serial-pico/src/pi', shell: true });
